@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      3.54.3
+// @version      3.54.4
 // @description  Keeps an automatic "story memory" for every MiniApps.ai chat and quietly feeds it back to the AI so it never forgets important facts.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -613,6 +613,14 @@
     },
     async set(key, value) {
       if (storageFailed) return; // never overwrite the real data with what a failed read gave
+      // Settings: another tab (or one that started before the key was entered) holds settings
+      // without the API key or sync token; saving them must not wipe the ones stored here.
+      // Only clearing the box in Settings removes a key.
+      if (key === 'settings' && value && !value.keysCleared) {
+        const old = await Store.get('settings', null).catch(() => null);
+        if (old) for (const k of ['apiKey', 'githubToken', 'gistId']) if (!value[k] && old[k]) { value[k] = old[k]; if (value === settings) settings[k] = old[k]; }
+      }
+      if (key === 'settings' && value) delete value.keysCleared;
       const raw = JSON.stringify(value);
       try {
         if (hasGM) await withTimeout(GM.setValue(key, raw), 15000);
@@ -1400,6 +1408,8 @@
   async function callLLMWith(system, user, slot = 0) {
     const s = settings;
     const model = s.model || DEFAULT_MODELS[s.provider] || '';
+    // (This tab may have started before the key was saved, or in another tab: look again.)
+    if (s.provider !== 'miniapps' && !s.apiKey) { const st = await Store.get('settings', {}); if (st && st.apiKey) settings.apiKey = st.apiKey; }
     if (s.provider !== 'miniapps' && !s.apiKey) throw new Error('No API key on this device: API keys are not synced between devices; paste it in Story Manager → Settings here');
     if (s.provider === 'anthropic') {
       const d = await postJSON('https://api.anthropic.com/v1/messages', {
@@ -7631,6 +7641,7 @@
     const collect = () => ({
       provider: f.provider.value,
       apiKey: f.apiKey.value.trim(),
+      keysCleared: !f.apiKey.value.trim() && !!settings.apiKey, // (the box was emptied on purpose)
       model: f.model.value.trim(),
       baseUrl: f.baseUrl.value.trim(),
       miniappsSlug: f.miniappsSlug.value.trim() || 'claude-37',

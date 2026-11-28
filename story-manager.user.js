@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      3.54.2
+// @version      3.54.3
 // @description  Keeps an automatic "story memory" for every MiniApps.ai chat and quietly feeds it back to the AI so it never forgets important facts.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1400,7 +1400,7 @@
   async function callLLMWith(system, user, slot = 0) {
     const s = settings;
     const model = s.model || DEFAULT_MODELS[s.provider] || '';
-    if (s.provider !== 'miniapps' && !s.apiKey) throw new Error('No API key set (Story Manager → Settings)');
+    if (s.provider !== 'miniapps' && !s.apiKey) throw new Error('No API key on this device: API keys are not synced between devices; paste it in Story Manager → Settings here');
     if (s.provider === 'anthropic') {
       const d = await postJSON('https://api.anthropic.com/v1/messages', {
         'Content-Type': 'application/json',

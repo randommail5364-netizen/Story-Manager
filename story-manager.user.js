@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      3.54.4
+// @version      3.55.0
 // @description  Keeps an automatic "story memory" for every MiniApps.ai chat and quietly feeds it back to the AI so it never forgets important facts.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -3822,14 +3822,14 @@
   // Runs the whole pipeline for a chat: summarise new replies, fold them in,
   // write chapters. all = fold everything waiting now (not only every
   // foldEvery replies). Returns 'done', 'stopped', 'failed' or 'skipped'.
-  async function updateMemory(id, msgs, { force = false } = {}) {
+  async function updateMemory(id, msgs, { force = false, noHold = false } = {}) {
     const chat = await getChat(id, true);
     if (busy[id] || compare.running || (!chat.enabled && !force)) return 'skipped';
     // A first read of the chat starts at its beginning: note the greeting.
     if (!chat.processedIds.length && !chat.log.length && msgs.length) chat.greetingId = greetingOf(msgs);
     let todo = unprocessed(chat, msgs);
     // The newest replies wait: the user often has them redone.
-    const hold = Math.max(0, Number(settings.holdBack) || 0);
+    const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) {
       const replies = msgs.filter((m) => m.role === 'assistant');
       if (replies.length >= hold) {
@@ -4027,6 +4027,7 @@
   }
   // Once per story (and again if the first message is edited): read the cast from it.
   async function ensureSetupCast(chat, msgs) {
+    if (chat.setupCast && chat.setupCast.imported) return; // (an imported story: its first message is not a setup)
     let first = firstUserMessage(chat, msgs);
     if (!first && !(chat.setupCast && chat.setupCast.text)) {
       // Reading the whole chat is slow on a long story: at most once a day when it fails.
@@ -5447,16 +5448,16 @@
   // Starts a new chat with the same bot that carries on the story: its first
   // message holds the memory and the last AI reply, and the new chat gets a
   // copy of this chat's memory. For chats that got too long for the AI.
-  async function continueInNewChat(chat) {
-    const conv = await rpc('GET', '/conversations/' + chat.id);
+  async function continueInNewChat(chat, opts = {}) {
+    // (An imported story: the bot is the one of the chat it was imported from, and its last part is the "last reply".)
+    const conv = await rpc('GET', '/conversations/' + (opts.botChatId || chat.id));
     const toolId = conv && (conv.toolId || (conv.tool && conv.tool.id));
     if (!toolId) throw new Error('Could not find which bot this chat uses');
-    const msgs = await fetchMessages(chat.id, { mode: 'latest' });
-    const last = [...msgs].reverse().find((m) => m.role === 'assistant');
+    const last = opts.lastText != null ? { text: opts.lastText } : [...(await fetchMessages(chat.id, { mode: 'latest' }))].reverse().find((m) => m.role === 'assistant');
     const plan = buildPlan(chat);
     // The first message may carry more than usual: it is the only one at first.
     const memory = plan ? composeMemory(Object.assign(plan, { budget: Math.max(plan.budget, 30000) }), '').text : '';
-    const text = memory + '\n\n(OOC: We are continuing our story from a previous chat that became too long. ' +
+    const text = memory + '\n\n(OOC: ' + (opts.lastText != null ? 'We are continuing a story that was written elsewhere. ' : 'We are continuing our story from a previous chat that became too long. ') +
       'The notes above hold everything important so far.' + (last ? ' This was your last reply there:)\n\n' + last.text.slice(-6000) +
       '\n\n(OOC: Continue the story from exactly this point, in the same style.)' : ' Continue the story from where it left off.)');
     const res = await rpc('POST', '/chat', {
@@ -5476,7 +5477,8 @@
     // These summaries are of replies in the old chat, not missing ones.
     for (const e of copy.log) e.inherited = true;
     copy.inheritedMarked = true;
-    logJob(copy, { kind: 'continue', label: 'Continued the story from chat ' + chat.id.slice(0, 8), ok: true, ms: 0 });
+    delete copy.importedFrom;
+    logJob(copy, { kind: 'continue', label: opts.lastText != null ? 'Continued the imported story (' + (chat.importedFrom || 'files') + ')' : 'Continued the story from chat ' + chat.id.slice(0, 8), ok: true, ms: 0 });
     chats[id] = copy;
     if (!chatIndex.includes(id)) chatIndex.push(id);
     await Store.set('chatIndex', chatIndex);
@@ -5486,10 +5488,72 @@
     copy.pinnedMemoryId = null;
     copy.tool = { toolId, revision: conv.toolRevision || (conv.tool && conv.tool.revision) || 1, modelId: conv.modelId || (conv.model && conv.model.id) || '' };
     if (openerId) await pinMemory(copy, String(openerId), text.replace(MEM_BLOCK_RE, ''));
+    if (opts.lastText != null) return id; // (the import's working copy is not a chat of its own)
     chat.continuedIn = id;
     logJob(chat, { kind: 'continue', label: 'Story continued in a new chat (' + id.slice(0, 8) + ')', ok: true, ms: 0 });
     await saveChat(chat);
     return id;
+  }
+
+  // Importing a story written elsewhere (.txt or .md files, read in name order): it is split
+  // into parts (its chapters, or about IMPORT_PART characters each), each part read like one
+  // AI reply, the memory built from them all, and the story continued in a new chat with the
+  // same bot as the chat open now.
+  const IMPORT_PART = 6000;
+  function importText(name, raw) {
+    let t = String(raw || '').replace(/\r\n?/g, '\n');
+    if (/\.md$/i.test(name)) {
+      t = t.replace(/^---\n[\s\S]*?\n---\n/, '') // (front matter)
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/^\s{0,3}(?:[-*_]\s*){3,}$/gm, '').replace(/^\s{0,3}>\s?/gm, '')
+        .replace(/(\*\*|__)(.+?)\1/g, '$2').replace(/(^|[^*\w])[*_]([^*_\n]+)[*_](?=[^*\w]|$)/g, '$1$2').replace(/`+/g, '');
+    }
+    return t.replace(/\n{3,}/g, '\n\n').trim();
+  }
+  const CHAPTER_HEAD_RE = /^\s{0,3}(?:#{1,3}\s+.+|(?:chapter|part|ch\.?)\s*[\divxlc]+\b.*)$/gim;
+  function splitStory(text) {
+    // By chapter headings when there are any, then long chapters by paragraphs.
+    const heads = [...text.matchAll(CHAPTER_HEAD_RE)].map((m) => m.index);
+    const chapters = [];
+    if (heads.length >= 2) { if (heads[0] > 0) chapters.push(text.slice(0, heads[0])); heads.forEach((h, i) => chapters.push(text.slice(h, heads[i + 1]))); } else chapters.push(text);
+    const parts = [];
+    for (const ch of chapters.map((c) => c.trim()).filter(Boolean)) {
+      if (ch.length <= IMPORT_PART * 1.5) { parts.push(ch); continue; }
+      let cur = '';
+      for (const para of ch.split(/\n\s*\n/)) {
+        if (cur && cur.length + para.length > IMPORT_PART) { parts.push(cur.trim()); cur = ''; }
+        cur += (cur ? '\n\n' : '') + para;
+      }
+      if (cur.trim()) parts.push(cur.trim());
+    }
+    return parts.map((p) => p.replace(/^\s{0,3}#{1,6}\s+/gm, '')); // (markdown headings: kept until here to find the chapters)
+  }
+  async function importStory(botChatId, files) {
+    const list = [...files].filter((f) => /\.(txt|md)$/i.test(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (!list.length) throw new Error('choose .txt or .md files');
+    const texts = [];
+    for (const f of list) texts.push(importText(f.name, await f.text()));
+    const parts = splitStory(texts.filter(Boolean).join('\n\n'));
+    if (!parts.length) throw new Error('the files have no text');
+    const id = 'import-' + uuid4();
+    const imp = Object.assign(newChat(id), { format: 'facts', enabled: true, importedFrom: list.map((f) => f.name).join(', '), setupCast: { text: '', cast: [], imported: true } });
+    chats[id] = imp;
+    const msgs = [];
+    parts.forEach((p, i) => { msgs.push({ id: id + '-u' + i, role: 'user', text: '(continue)' }); msgs.push({ id: id + '-a' + i, role: 'assistant', text: p }); });
+    try {
+      // Until everything is read (an update stops between steps; each run goes on where it stopped).
+      for (let round = 0; round < 50; round++) {
+        const r = await updateMemory(id, msgs, { force: true, noHold: true });
+        if (r === 'stopped') throw Object.assign(new Error('stopped'), { stopped: true });
+        if (r === 'failed') throw new Error(imp.lastError || 'the memory update failed');
+        if (r === 'skipped' || imp.log.length >= parts.length) break;
+      }
+      if (imp.log.length < parts.length) throw new Error('only ' + imp.log.length + ' of ' + parts.length + ' parts could be read');
+      return await continueInNewChat(imp, { botChatId, lastText: parts[parts.length - 1] });
+    } finally {
+      delete chats[id];
+      await Store.set('chat:' + id, null);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -6787,6 +6851,22 @@
       }
     };
 
+    const importNew = () => {
+      const pick = el('input', { type: 'file', accept: '.txt,.md,text/plain,text/markdown', multiple: true });
+      pick.onchange = async () => {
+        if (!pick.files || !pick.files.length) return;
+        if (!confirm('Import ' + pick.files.length + ' file' + (pick.files.length === 1 ? '' : 's') + '? Story Manager reads the story (one keeper request per part, a few minutes for a long story), builds its memory, then starts a new chat with this bot that continues it. This chat stays as it is.')) return;
+        try {
+          toast('Reading the story… (keep this page open)');
+          const id = await importStory(chat.id, pick.files);
+          location.href = location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : '/c/' + id;
+        } catch (e) {
+          toast(e.stopped ? 'Import stopped.' : 'Could not import the story: ' + (e.message || e), !e.stopped);
+        }
+      };
+      pick.click();
+    };
+
     const undo = async () => {
       if (!chat.history.length) return;
       restore(chat, chat.history.shift());
@@ -6973,7 +7053,8 @@
         el('button', { class: 'btn', disabled: !chat.history.length, onclick: undo }, 'Undo last change')),
       el('div', { class: 'btns' },
         el('button', { class: 'btn', disabled: isBusy, onclick: () => runNow(true) }, 'Rebuild from whole chat'),
-        el('button', { class: 'btn', disabled: isBusy, onclick: continueNew }, 'Continue in a new chat')),
+        el('button', { class: 'btn', disabled: isBusy, onclick: continueNew }, 'Continue in a new chat'),
+        el('button', { class: 'btn', disabled: isBusy, onclick: importNew }, 'Import a story (.txt / .md)')),
       el('details', { class: 'entrybox' }, el('summary', {}, '🛠 Repair tools (rarely needed)'), el('div', { class: 'btns' },
         el('button', { class: 'btn', disabled: isBusy || !chat.log.length, onclick: async () => {
           if (busy[chat.id]) { toast('The memory is being updated right now — try again in a moment'); return; }

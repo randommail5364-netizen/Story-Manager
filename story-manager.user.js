@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      3.55.0
+// @version      3.56.0
 // @description  Keeps an automatic "story memory" for every MiniApps.ai chat and quietly feeds it back to the AI so it never forgets important facts.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -666,6 +666,20 @@
 
   let settings = Object.assign({}, DEFAULT_SETTINGS);
   let chatIndex = [];           // ids of every chat we have state for
+  // A small summary of every story (when it last changed, when it was synced, its bot, whether
+  // it has a memory), so the stories need not all be loaded: only the one open is.
+  let chatMeta = {};
+  function noteMeta(c) {
+    if (!c || !c.id) return;
+    const m = { changedAt: c.changedAt || 0, syncedAt: c.syncedAt || 0, toolId: (c.tool && c.tool.toolId) || '', hasMemory: !!((c.log && c.log.length) || (c.processedIds && c.processedIds.length)) };
+    const old = chatMeta[c.id];
+    if (old && old.changedAt === m.changedAt && old.syncedAt === m.syncedAt && old.toolId === m.toolId && old.hasMemory === m.hasMemory) return;
+    chatMeta[c.id] = m;
+    Store.set('chatMeta', chatMeta);
+  }
+  // The bots the user writes stories with (from every story, loaded or not).
+  const storyTool = (toolId) => !!toolId && Object.entries(chatMeta).some(([id, m]) => m.toolId === toolId && !helperIds.has(id)) ||
+    Object.values(chats).some((c) => c.tool && c.tool.toolId === toolId && !helperIds.has(c.id));
   const chats = {};             // id -> chat state (cache)
   let currentId = null;
   const busy = {};              // id -> true while a memory update runs
@@ -723,6 +737,7 @@
       if (chat.version < 3) await migrate(chat);
       // Stories saved by older versions get the current cleaning rules too.
       if (tidy(chat).length) await saveChat(chat);
+      noteMeta(chat);
       return chats[id];
     }
     if (!create) return null;
@@ -788,6 +803,7 @@
       chat.entries = built;
     }
     await Store.set('chat:' + chat.id, chat);
+    noteMeta(chat);
     try { refreshAgo(); } catch (e) { /* the panel is not set up yet */ } // "updated … ago" shows the new time at once
     publishInjectMap();
     if (!fromSync) scheduleSync();
@@ -882,10 +898,15 @@
         // A big gist comes with some files' content cut off or missing (GitHub
         // limits the total): those are read from raw_url instead.
         const readFile = async (f) => (f.truncated || !f.content) && f.raw_url ? requestJSON('GET', f.raw_url, {}, undefined) : JSON.parse(f.content);
+        // Which stories changed on GitHub (index.json; an older gist without it: every file is read).
+        let remoteIndex = null;
+        try { remoteIndex = gist.files['index.json'] ? await readFile(gist.files['index.json']) : null; } catch (e) { /* read them all */ }
         const remote = {};
         for (const [name, f] of Object.entries(gist.files || {})) {
           const m = name.match(/^chat-([0-9a-f-]+)\.json$/i);
           if (!m) continue;
+          const known = chatMeta[m[1]];
+          if (remoteIndex && known && (remoteIndex[m[1]] || 0) <= (known.changedAt || 0)) continue; // (not newer: not downloaded)
           // Big files come without their content: it is read from raw_url.
           try { remote[m[1]] = await readFile(f); } catch (e) { /* unreadable: skip */ }
         }
@@ -913,10 +934,10 @@
         let loaded = 0;
         for (const [cid, r] of Object.entries(remote)) {
           if (!r || !r.id || busy[cid]) continue;
-          const local = await getChat(cid, false);
           // The newest real change wins (a device that only looked at or tidied
           // an old copy has not changed it, so it cannot win: see contentKey).
-          if (local && (local.changedAt || 0) >= (r.changedAt || 0)) continue;
+          const localAt = chats[cid] ? chats[cid].changedAt || 0 : chatMeta[cid] ? chatMeta[cid].changedAt || 0 : (await getChat(cid, false) || {}).changedAt || 0;
+          if (localAt >= (r.changedAt || 0)) continue;
           // Updated in place, so an open panel keeps working on the same chat.
           const fresh = Object.assign(newChat(cid), { format: 'classic' }, r, { id: cid, syncedAt: r.changedAt || 0 });
           if (chats[cid]) { for (const k of Object.keys(chats[cid])) delete chats[cid][k]; Object.assign(chats[cid], fresh); } else chats[cid] = fresh;
@@ -927,6 +948,8 @@
         // Changed here since the last save to GitHub: save them.
         const files = {};
         for (const cid of chatIndex) {
+          const meta = chatMeta[cid];
+          if (!chats[cid] && meta && (meta.changedAt || 0) <= (meta.syncedAt || 0)) continue; // (unchanged here: not loaded)
           const c = chats[cid] || await getChat(cid, false);
           if (!c || busy[cid] || (c.changedAt || 0) <= (c.syncedAt || 0)) continue;
           const r = remote[cid];
@@ -934,6 +957,11 @@
           files['chat-' + cid + '.json'] = { content: JSON.stringify(Object.assign({}, c, { syncedAt: undefined })) };
         }
         if (helperAll.some((h) => !remoteHelpers.includes(h)) || remoteHelpers.some((h) => notHelpers.includes(h))) files['helpers.json'] = { content: JSON.stringify(helperAll) };
+        // The index: when each story last changed (so other devices download only newer ones).
+        const index = {};
+        for (const cid of chatIndex) { const at = chats[cid] ? chats[cid].changedAt : chatMeta[cid] && chatMeta[cid].changedAt; if (at) index[cid] = Math.max(at, (remoteIndex && remoteIndex[cid]) || 0); }
+        for (const [cid, at] of Object.entries(remoteIndex || {})) if (!(cid in index)) index[cid] = at;
+        if (JSON.stringify(index) !== JSON.stringify(remoteIndex)) files['index.json'] = { content: JSON.stringify(index) };
         if (notHelpers.some((h) => !remoteNot.includes(h))) files['not-helpers.json'] = { content: JSON.stringify(notHelpers) };
         if ((settings.settingsAt || 0) > ((remoteSettings && remoteSettings.at) || 0)) files['settings.json'] = { content: JSON.stringify({ at: settings.settingsAt, values: sharedSettings() }) };
         const names = Object.keys(files).filter((n) => /^chat-/.test(n));
@@ -942,7 +970,7 @@
           if (files['settings.json']) sync.remoteSettings = { at: settings.settingsAt, keeper: settings.provider === 'miniapps' ? settings.miniappsSlug : settings.provider };
           for (const n of names) {
             const c = chats[n.slice(5, -5)];
-            if (c) { c.syncedAt = c.changedAt; await Store.set('chat:' + c.id, c); }
+            if (c) { c.syncedAt = c.changedAt; await Store.set('chat:' + c.id, c); noteMeta(c); }
           }
         }
         sync.state = 'ok';
@@ -1567,7 +1595,7 @@
     // With the same bot as one of the user's stories, asking MiniApps for a
     // new chat can hand back the user's own (new) story chat. So never start a
     // new helper chat then: keep using an existing one, or stop.
-    const storyBot = Object.values(chats).some((c) => c.tool && c.tool.toolId === toolCache.id && !helperIds.has(c.id));
+    const storyBot = storyTool(toolCache.id);
     if (!reuse && storyBot) {
       const existing = helperChats.find((h) => h && h.slug === slug);
       if (!existing) {
@@ -5553,6 +5581,8 @@
     } finally {
       delete chats[id];
       await Store.set('chat:' + id, null);
+      delete chatMeta[id];
+      await Store.set('chatMeta', chatMeta);
     }
   }
 
@@ -5936,7 +5966,9 @@
       if (helperChats[slot]) rememberHelper(helperChats[slot].id);
     }
     publishHidden();
-    for (const id of chatIndex) await getChat(id, false);
+    chatMeta = await Store.get('chatMeta', {}) || {};
+    // Once (stories saved before this summary existed): build it, which loads each story one time.
+    if (chatIndex.some((id) => !chatMeta[id])) for (const id of chatIndex) if (!chatMeta[id]) { const c = await getChat(id, false); if (c) noteMeta(c); }
     // A sync link from another device (miniapps.ai/#smx-sync=TOKEN): save the
     // token and take it out of the address bar.
     const link = location.hash.match(/smx-sync=([A-Za-z0-9_-]{8,255})/);
@@ -6060,7 +6092,7 @@
   // changed reply (or the reply after a changed message of the user's) is
   // summarised again at the next update.
   async function overwritten(cid, ids, changed) {
-    const chat = chats[cid];
+    const chat = chats[cid] || (chatIndex.includes(cid) ? await getChat(cid, false) : null);
     // The pinned memory message is not a story message: it is left out (its
     // own loss is noticed when it is next updated); the others still count.
     ids = ids.filter(Boolean).map(String).filter((x) => x !== chat?.pinnedMemoryId);
@@ -6383,6 +6415,8 @@
   function setCurrent(id) {
     if (!id || id === currentId || helperIds.has(id)) return;
     currentId = id;
+    // Only the open story is loaded (the others when they are opened).
+    ready.then(() => getChat(id, false)).then((c) => { if (c && currentId === id) { publishInjectMap(); renderPanel(); setStatus(); } }).catch(() => {});
     renderPanel();
     setStatus();
     runSync().catch(() => {}); // the other device may have a newer memory of this chat
@@ -6651,10 +6685,10 @@
       return el('div', {},
         el('div', { class: 'status' }, el('b', {}, 'This is one of Story Manager\'s helper chats.'),
           el('div', {}, 'Story Manager sends its summary requests here; it is not one of your stories. Open your story chat to see its memory.'),
-          toolCache && chat.tool && toolCache.id === chat.tool.toolId || toolCache && Object.values(chats).some((c) => c.tool && c.tool.toolId === toolCache.id)
+          toolCache && chat.tool && toolCache.id === chat.tool.toolId || toolCache && storyTool(toolCache.id)
             ? el('div', { class: 'error' }, '⚠ Your memory keeper is the same bot you write stories with, so MiniApps may open these helper chats as your latest chat with it. Pick a different bot in Settings → MiniApps bot.') : null,
           el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => {
-            const latest = Object.values(chats).filter((c) => c.id !== chat.id && !helperIds.has(c.id) && (c.log.length || c.processedIds.length))
+            const latest = Object.entries(chatMeta).filter(([id, m]) => id !== chat.id && !helperIds.has(id) && m.hasMemory).map(([id, m]) => ({ id, changedAt: m.changedAt }))
               .sort((a, b) => (b.changedAt || 0) - (a.changedAt || 0))[0];
             if (!latest) { toast('No story with a memory yet on this device.'); return; }
             location.href = location.pathname.replace(chat.id, latest.id);
@@ -7702,7 +7736,7 @@
     const keyBox = el('div', {}, el('label', {}, 'API key'), f.apiKey, el('label', {}, 'Model'), f.model);
     const baseBox = el('div', {}, el('label', {}, 'Base URL'), f.baseUrl,
       el('div', { class: 'hint' }, 'OpenRouter: https://openrouter.ai/api/v1 · OpenAI: https://api.openai.com/v1 · Groq: https://api.groq.com/openai/v1'));
-    const sameBot = toolCache && Object.values(chats).some((c) => c.tool && c.tool.toolId === toolCache.id && !helperIds.has(c.id));
+    const sameBot = toolCache && storyTool(toolCache.id);
     const slugBox = el('div', {}, el('label', {}, 'MiniApps bot used as memory keeper (slug from its URL)'), f.miniappsSlug,
       sameBot ? el('div', { class: 'error' }, '⚠ This is a bot you also write stories with. Use a different bot here: otherwise MiniApps can open Story Manager\'s helper chats as your latest chat with it.') : null,
       el('div', { class: 'hint' }, 'Memory updates are sent to this bot in one helper chat in your MiniApps history (uses MiniApps credits).'),

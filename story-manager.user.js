@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.3.3
+// @version      4.3.4
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1876,6 +1876,8 @@
       try { const r = await fn(); logJob(chat, { kind, label, ok: true, ms: Date.now() - t0 }); progress[id].done++; return r; }
       catch (e) { if (!e.stopped) logJob(chat, { kind, label, ok: false, ms: Date.now() - t0, error: String(e.message || e).slice(0, 200) }); throw e; }
     };
+    // The cast from the user's first message (who the main characters are), once per story.
+    await ensureSetupCast(chat, msgs).catch((e) => { if (e.stopped) throw e; });
     // Chapters are written in a second helper slot while the next replies are read.
     let chapters = Promise.resolve();
     let chapterError = null;
@@ -8095,7 +8097,8 @@
       // Story / Chapters / Characters, so there is less to scroll. All three are
       // built (hidden ones too), so Save still saves everything.
       (() => {
-        const views = [['story', '📖 Story'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['characters', '👥 Characters (' + chat.entries.length + ')']];
+        if (stateMode(chat) && memTab === 'characters') memTab = 'story';
+        const views = [['story', '📖 Story'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')']].concat(stateMode(chat) ? [] : [['characters', '👥 Characters (' + chat.entries.length + ')']]);
         const bar = el('nav', { class: 'subtabs' }, ...views.map(([k, label]) => el('button', { class: memTab === k ? 'on' : '', onclick: (ev) => {
           // Only show/hide (what was typed stays); a tab is drawn the first time it is opened.
           memTab = k;
@@ -8129,7 +8132,7 @@
         ? 'The story\'s history. The newest chapters are sent in full, older ones by title once they no longer fit.'
         : 'Every ' + chapterSize() + ' AI replies become a chapter of the story\'s history.'),
       chapterBox),
-      el('div', { 'data-memtab': 'characters', style: memTab === 'characters' || allMemTabs ? undefined : 'display:none' },
+      stateMode(chat) ? null : el('div', { 'data-memtab': 'characters', style: memTab === 'characters' || allMemTabs ? undefined : 'display:none' },
       secretsBox,
       el('label', {}, '👥 Entries (' + chat.entries.length + ')'),
       el('div', { class: 'hint' }, chat.entries.length && memoryInMessage(chat) && !chat.memoryMsgCut
@@ -8141,7 +8144,7 @@
       el('div', { class: 'btns' }, el('button', { class: 'btn', onclick: addEntry }, '+ Add entry')),
       chat.ignored.length ? el('div', { class: 'hint' }, 'Deleted, not created again: ' + chat.ignored.join(', ') + ' ',
         el('button', { class: 'btn', onclick: async () => { chat.ignored = []; await saveChat(chat); renderPanel(true); } }, 'Allow again')) : null),
-      el('details', { class: 'entrybox' }, el('summary', {}, '🛠 More tools (rarely needed — Story Manager does these by itself)'), el('div', { class: 'btns' },
+      stateMode(chat) ? null : el('details', { class: 'entrybox' }, el('summary', {}, '🛠 More tools (rarely needed — Story Manager does these by itself)'), el('div', { class: 'btns' },
         factsMode(chat) ? el('button', { class: 'btn', disabled: isBusy, onclick: async () => {
           if (busy[chat.id]) { toast('The memory is being updated right now — try again in a moment'); return; }
           if (!confirm('Have the memory keeper write the list of relationships (who is dating, married, … and how things stand) for the pinned message? One request. (A rebuild does this at its end.)')) return;
@@ -8196,7 +8199,8 @@
         el('button', { class: 'btn', disabled: isBusy, onclick: () => runNow(true) }, 'Rebuild from whole chat'),
         el('button', { class: 'btn', disabled: isBusy, onclick: continueNew }, 'Continue in a new chat'),
         el('button', { class: 'btn', disabled: isBusy, onclick: importNew }, 'Import a story (.txt / .md)')),
-      el('details', { class: 'entrybox' }, el('summary', {}, '🛠 Repair tools (rarely needed)'), el('div', { class: 'btns' },
+      // (The old format's repair tools work on summaries and facts a State story does not have.)
+      stateMode(chat) ? null : el('details', { class: 'entrybox' }, el('summary', {}, '🛠 Repair tools (rarely needed)'), el('div', { class: 'btns' },
         el('button', { class: 'btn', disabled: isBusy || !chat.log.length, onclick: async () => {
           if (busy[chat.id]) { toast('The memory is being updated right now — try again in a moment'); return; }
           const left = chat.log.filter((e) => !e.inherited && !e.verified).length;
@@ -8943,29 +8947,19 @@
     return el('div', {},
       el('label', {}, 'Memory keeper AI'), providerSel,
       keyBox, baseBox, slugBox,
-      el('label', {}, 'Summarise new AI replies every … replies'), f.updateEvery,
+      // (The old format's settings — summary detail, fold interval, attachment sizes — are kept
+      // stored but not shown: State stories do not use them.)
+      el('label', {}, 'Read new AI replies into the story every … replies'), f.updateEvery,
       el('label', {}, 'Wait until the newest … AI replies are no longer the newest'), f.holdBack,
       el('div', { class: 'hint' }, 'They are summarised only once newer replies follow, so a reply you have redone is never summarised. 0 = no waiting.'),
-      el('label', {}, 'Update the story & characters every … AI replies'), f.foldEvery,
-      el('div', { class: 'hint' }, 'The newest reply summaries are always sent with your messages, so the story & characters can be updated less often. Update now does it straight away.'),
       el('label', {}, 'Chapter length (AI replies)'), f.chapterSize,
-      el('label', {}, 'Summary requests that may run at the same time'), f.parallel,
-      el('div', { class: 'hint' }, 'More than 1 makes catching up faster, each in its own helper chat. If the bot starts failing, set it back to 1.'),
       el('label', {}, 'Attach the memory to every … messages you send (0 = never)'), f.injectEvery,
-      el('label', {}, 'Summary detail'), f.detail,
-      el('div', { class: 'hint' }, 'How long reply summaries and character entries are. Standard: 300–1,500 characters per reply summary. Detailed: 700–3,000. Maximum: 1,200–5,000. More detail needs more memory-keeper requests (each one covers fewer replies). Summaries already written stay as they are; Rebuild from whole chat rewrites them.'),
-      el('label', {}, 'Most characters attached to one message'), f.injectBudget,
-      el('div', { class: 'hint' }, 'The story and entries in play are always attached; entries your message mentions and the newest reply summaries fill the rest of this space.'),
-      el('label', {}, 'Detailed reply summaries attached to each message'), f.logAttach,
-      el('div', { class: 'hint' }, 'Every AI reply gets a summary (length set by Summary detail above). The newest ones are attached to your messages in full, as far as the space above allows. More helps the AI remember detail, but makes every message longer.'),
       el('div', { class: 'row' }, f.pinMemory, el('label', { for: 'smx-pin' }, 'Pin the newest message that carries the memory')),
       el('div', { class: 'hint' }, 'MiniApps (PRO) keeps pinned messages in the AI\'s memory however long the chat gets. Uses one of the 2 pin slots; your own pins are left alone.'),
       el('div', { class: 'row' }, f.memoryMessage, el('label', { for: 'smx-memmsg' }, 'Keep the memory in that pinned message, updated in place')),
       el('div', { class: 'hint' }, 'The pinned message is edited (without a new reply) whenever the memory changes, so your new messages carry no memory and the chat stays short. If an edit fails, the memory is attached to messages again.'),
       el('div', { class: 'row' }, f.hideHelpers, el('label', { for: 'smx-hide' }, 'Hide the helper chats from MiniApps\' chat lists')),
       el('div', { class: 'row' }, f.autoEnable, el('label', { for: 'smx-auto' }, 'Automatically manage new chats')),
-      el('label', {}, 'Characters and history in the pinned message'), f.momentsShown,
-      el('label', {}, 'Open Threads in the pinned message'), f.threadsShown,
       el('div', { class: 'row' }, f.blockSounds, el('label', { for: 'smx-sounds' }, 'Block MiniApps\' own sounds (so your music is not paused)')),
       el('div', { class: 'hint' }, 'Stops MiniApps\' ringtones and notification sounds, and keeps its audio channel off until you tap something. Turn off if a MiniApps voice feature stops working.'),
       el('label', {}, 'Button position'), f.buttonSide,

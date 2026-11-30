@@ -237,12 +237,15 @@ test('nothing refers to what does not exist; replies outside what was read are r
 // ---- Phase 2: reading replies into the state (with a fake keeper), rewinds, the pinned message ----
 const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---------------------------------------------------------------------------\n  // Memory injection'));
 const pipe = new Function('stub', core + `
-  const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop } = stub;
+  const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel } = stub;
+  const makeChapter = (...a) => stub.makeChapter(...a);
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
+  replyRange: () => 'replies', saveChat: async () => {}, renderPanel: () => {}, chaptersMade: [],
+  makeChapter: async (chat, items, at, notes, slot) => { stub.chaptersMade.push({ items, slot }); return { title: 't', text: items.map((i) => i.text).join(' | '), ids: items.map((i) => i.id) }; },
   answers: [], asked: [], callLLM: async (system, user) => { stub.asked.push(user); return stub.answers.shift(); },
 };
 const P = pipe(stub);
@@ -358,6 +361,24 @@ test2('a story from the old version waits for its rebuild: nothing read, its pin
   assert.strictEqual(P.buildStatePlan(old), null);
   const fresh = P.toStateChat({ format: 'state', state: P.emptyState(), stateLog: [] });
   assert(!fresh.awaitingRebuild);
+});
+
+test2('chapters are written from the replies themselves, five at a time, in the second slot; a reply no longer at hand uses its note', async () => {
+  const chat = newStory();
+  for (let i = 1; i <= 11; i++) chat.log.push({ id: 'a' + i, at: i, text: 'note ' + i, folded: true });
+  const raw = new Map(Array.from({ length: 9 }, (_, i) => ['a' + (i + 1), 'full reply ' + (i + 1)]));
+  stub.chaptersMade.length = 0;
+  await P.writeStateChapters(chat, async (k, l, fn) => fn(), raw);
+  assert.strictEqual(chat.chapters.length, 2);
+  assert(/full reply 1 \| .* \| full reply 5$/.test(chat.chapters[0].text), chat.chapters[0].text);
+  assert(/full reply 9 \| note 10$/.test(chat.chapters[1].text), chat.chapters[1].text);
+  assert(stub.chaptersMade.every((c) => c.slot === 1));
+  assert.strictEqual(chat.log.filter((e) => e.chapter == null).length, 1);
+});
+
+test2('the keeper answers with one-line notes (older answers with summaries still work)', () => {
+  assert.deepStrictEqual(P.parseStateAnswer('{"notes":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
+  assert.deepStrictEqual(P.parseStateAnswer('{"summaries":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
 });
 
 (async () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.0.1
+// @version      4.1.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1371,10 +1371,10 @@
   function stateSystem() {
     return [
       'You keep the STATE of a long interactive story: its characters, relationships, groups, threads (goals, promises, appointments, mysteries), secrets, world and important moments.',
-      'You get the state as it is now and the new story replies, numbered [R12] etc. Answer with the CHANGES the new replies make to the state, and a short summary of each reply.',
+      'You get the state as it is now and the new story replies, numbered [R12] etc. Answer with the CHANGES the new replies make to the state, and one line per reply saying what happened in it.',
       '',
       'Answer with JSON only, exactly this shape:',
-      '{"summaries":[{"reply":12,"text":"3 to 6 sentences: what happened, who did what, what was decided, how people felt."}],',
+      '{"notes":[{"reply":12,"text":"one short line: what happened"}],',
       ' "changes":[ ...change objects... ]}',
       '',
       'Every change has "op", "at" (the reply number it comes from), "type" and "certainty":',
@@ -1449,7 +1449,8 @@
     const a = t.indexOf('{'), b = t.lastIndexOf('}');
     if (a < 0 || b <= a) throw new Error('the keeper gave no JSON');
     const j = JSON.parse(t.slice(a, b + 1));
-    return { summaries: Array.isArray(j.summaries) ? j.summaries : [], changes: Array.isArray(j.changes) ? j.changes : [] };
+    const notes = Array.isArray(j.notes) ? j.notes : Array.isArray(j.summaries) ? j.summaries : [];
+    return { notes, changes: Array.isArray(j.changes) ? j.changes : [] };
   }
 
   // Groups the replies to read into requests: in order, within STATE_CHUNK_CHARS and STATE_REPLIES.
@@ -1486,8 +1487,8 @@
     chat.state = r.state;
     chat.stateLog = (chat.stateLog || []).concat(r.log);
     for (const it of items) {
-      const sum = ans.summaries.find((x) => Number(x.reply) === it.at);
-      chat.log.push({ id: it.id, at: it.at, text: String((sum && sum.text) || '').trim() || '(no summary)', folded: true, run });
+      const note = ans.notes.find((x) => Number(x.reply) === it.at);
+      chat.log.push({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run });
     }
     chat.stateReport = { at: Date.now(), replies: first === last ? 'reply ' + first : 'replies ' + first + '–' + last, applied: r.accepted.length, repeated: r.repeated.length,
       rejected: r.rejected.slice(0, 40).map(([c, why]) => [JSON.stringify(c).slice(0, 300), why]) };
@@ -1515,6 +1516,7 @@
     if (force) delete chat.awaitingRebuild;
     if (!chat.processedIds.length && !chat.log.length && msgs.length) chat.greetingId = greetingOf(msgs);
     let replies = storyReplies(chat, msgs);
+    const raw = new Map(replies.map((r) => [r.id, (r.prompt ? 'THE USER WROTE: ' + r.prompt + '\n\n' : '') + 'THE STORY REPLY:\n' + r.text]));
     const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
     if (force) {
@@ -1539,6 +1541,10 @@
       try { const r = await fn(); logJob(chat, { kind, label, ok: true, ms: Date.now() - t0 }); progress[id].done++; return r; }
       catch (e) { if (!e.stopped) logJob(chat, { kind, label, ok: false, ms: Date.now() - t0, error: String(e.message || e).slice(0, 200) }); throw e; }
     };
+    // Chapters are written in a second helper slot while the next replies are read.
+    let chapters = Promise.resolve();
+    let chapterError = null;
+    const moreChapters = () => { chapters = chapters.then(() => writeStateChapters(chat, job, raw)).catch((e) => { chapterError = chapterError || e; }); };
     try {
       for (const ch of chunks) {
         const range = ch.length === 1 ? 'reply ' + ch[0].at : 'replies ' + ch[0].at + '–' + ch[ch.length - 1].at;
@@ -1552,13 +1558,18 @@
         // Saved after every request: a stopped or failed run goes on from here.
         await saveChat(chat);
         renderPanel();
-        await writeChapters(chat, job, true);
+        moreChapters();
+        if (chapterError) throw chapterError;
       }
-      await writeChapters(chat, job, false);
+      moreChapters();
+      await chapters;
+      if (chapterError) throw chapterError;
+      await shortenChapters(chat, job);
       await saveChat(chat);
       await refreshMemoryMessage(chat);
       return 'done';
     } catch (e) {
+      await chapters.catch(() => {});
       if (e.stopped) { await saveChat(chat); toast('Stopped. What was finished is kept; tap "Update now" to continue.'); return 'stopped'; }
       chat.lastError = String(e.message || e);
       await saveChat(chat);
@@ -1569,6 +1580,26 @@
       if (!anyBusy()) keepAwake(false);
       delete progress[id];
       setStatus();
+      renderPanel();
+    }
+  }
+
+  // Chapters from the replies themselves (not from notes about them): every chapterSize() replies
+  // read into the state become a chapter. raw: reply id → its text (with the user message before it).
+  // A reply no longer at hand (an older page of the chat) falls back to its one-line note.
+  async function writeStateChapters(chat, job, raw) {
+    for (;;) {
+      const ready = chat.log.filter((e) => e.chapter == null);
+      if (ready.length < chapterSize()) return;
+      const items = ready.slice(0, chapterSize());
+      checkStop();
+      const ch = await job('chapter', 'Wrote chapter ' + (chat.chapters.length + 1) + ' (' + replyRange(chat, items) + ')',
+        () => makeChapter(chat, items.map((e) => ({ id: e.id, text: raw.get(e.id) || e.text })), undefined, undefined, 1));
+      // (A rewind meanwhile may have dropped these replies: then the chapter is not kept.)
+      if (!items.every((e) => chat.log.includes(e))) return;
+      chat.chapters.push(ch);
+      for (const e of items) e.chapter = chat.chapters.length - 1;
+      await saveChat(chat);
       renderPanel();
     }
   }
@@ -2586,7 +2617,7 @@
   function chapterSystem() {
     return [
       'You are the continuity editor for a long-running interactive story / roleplay chat.',
-      'Your job now: turn the EVENTS (summaries of consecutive story replies) into one chapter of the story\'s history.',
+      'Your job now: turn the EVENTS (consecutive story replies, or summaries of them) into one chapter of the story\'s history.',
       '- Give the chapter a short title (3 to 8 words) naming what it is about.',
       '- Then write 600 to 1,500 characters of past-tense prose covering, in order, every important event and turning point, who was involved, what changed between the characters, and how the chapter ends. Use names. Skip small talk; keep anything that will matter later.',
       '- Never invent anything.',
@@ -2979,7 +3010,7 @@
   }
 
   // Job 3: a run of summaries becomes a chapter of the story's history.
-  async function makeChapter(chat, items, at, notes) {
+  async function makeChapter(chat, items, at, notes, slot = 0) {
     const idx = at == null ? chat.chapters.length : at;
     const prev = chat.chapters[idx - 1];
     const n = idx + 1;
@@ -2987,7 +3018,7 @@
       'EVENTS (oldest first):\n<<<\n' + formatEvents(items) + '\n>>>\n\n' +
       (notes ? 'A REVIEW OF THE PREVIOUS VERSION OF THIS CHAPTER FOUND THESE PROBLEMS (avoid them; follow the EVENTS exactly):\n<<<\n' + notes + '\n>>>\n\n' : '') +
       'JOB: CHAPTER. Write chapter ' + n + ' now.';
-    const out = cleanOutput(await callLLM(chapterSystem(), user));
+    const out = cleanOutput(await callLLM(chapterSystem(), user, slot));
     checkStop();
     const m = out.match(/^[^\S\n]*[*#_]*[^\S\n]*=+[^\S\n]*CHAPTER\b[^\S\n]*:?([^\n=]*?)[^\S\n]*=+[^\n]*$/im);
     const title = (m ? m[1] : '').replace(/^\s*\d+\s*[:.–—-]\s*/, '').replace(/[*_#]/g, '').trim();

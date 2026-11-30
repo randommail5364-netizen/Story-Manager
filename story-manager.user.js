@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.2.0
+// @version      4.2.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1083,7 +1083,7 @@
         else if (!event && by !== 'user') return 'lasting things need something that happened';
         const items = x.fields[c.field] || [];
         if (c.op === 'drop') { const it = items.find((i) => i.id === c.item && !i.retired); return it ? guarded(it) : 'no such item'; }
-        if (c.op === 'note' && c.item) { const it = items.find((i) => i.id === c.item && !i.retired); if (!it) return 'no such item'; }
+        if (c.op === 'note' && c.item && !c.text) { const it = items.find((i) => i.id === c.item && !i.retired); if (!it) return 'no such item'; }
         if (c.op === 'set') { const cur = items.find((i) => !i.retired); if (cur) return guarded(cur); }
         return '';
       }
@@ -1139,7 +1139,7 @@
         return '';
       }
       case 'addSecret':
-        if (!ch(c.owner)) return 'its owner is not a known character';
+        if (!ch(c.owner) && !s.groups[c.owner]) return 'its owner is not a known character or group';
         return String(c.text || '').trim() ? '' : 'no text';
       case 'knows': {
         const sec = s.secrets[c.secret];
@@ -1211,9 +1211,10 @@
       case 'note': {
         const x = s.chars[c.char];
         const items = x.fields[c.field] || (x.fields[c.field] = []);
-        const same = c.item ? items.find((i) => i.id === c.item) : items.find((i) => !i.retired && normText(i.text) === normText(c.text));
+        const same = (c.item && items.find((i) => i.id === c.item && !i.retired)) || (c.text ? items.find((i) => !i.retired && normText(i.text) === normText(c.text)) : null);
         if (same) { if (!same.from.includes(c.at)) same.from.push(c.at); if (by === 'user') mark(same); if (c.text && by === 'user') same.text = String(c.text); return same.id; }
-        const id = newId(Object.fromEntries(items.map((i) => [i.id, 1])), c.text);
+        const taken = Object.fromEntries(items.map((i) => [i.id, 1]));
+        const id = c.item && !taken[slug(c.item)] ? slug(c.item) : newId(taken, c.text);
         items.push(mark({ id, text: String(c.text), from: [c.at] }));
         return id;
       }
@@ -1344,12 +1345,14 @@
     // "note" on a one-value field is a "set", and "set" on a list is a "note".
     if (c.op === 'note' && SINGLE_FIELDS.has(c.field) && !c.item) c.op = 'set';
     else if (c.op === 'set' && c.field && CHAR_FIELDS.has(c.field) && !SINGLE_FIELDS.has(c.field)) c.op = 'note';
+    // A "character" that is a group is the group (one entry, not two).
+    if (c.op === 'addChar' && c.kind === 'group') { c.op = 'addGroup'; c.members = c.members || []; delete c.kind; delete c.aliases; }
     // Adding a group that is already there: only its new members join.
     if (c.op === 'addGroup' && c.name) {
       const id = findRef(s.groups, c.id || c.name, (g) => [g.name]);
       const known = s.groups[id] || Object.values(s.groups).find((g) => normText(g.name) === normText(c.name));
       if (known) {
-        const joining = (c.members || []).map((m) => findRef(s.chars, m, (x) => [x.name].concat(x.aliases || []))).filter((m) => s.chars[m] && !known.members.includes(m));
+        const joining = (c.members || []).map((m) => findRef(s.chars, m, (x) => [x.name].concat(x.aliases || []))).filter((m) => typeof m === 'string' && !known.members.includes(m) && !known.members.includes(slug(m)));
         return joining.length ? { op: 'joinAll', group: known.id, chars: joining, at: c.at, by: c.by, type: 'event' } : { op: 'known', at: c.at };
       }
     }
@@ -1369,7 +1372,14 @@
     for (const k of ['char', 'from', 'to', 'a', 'b', 'owner', 'who']) if (typeof c[k] === 'string' && !(c.op === 'merge' && c.kind === 'thread' && (k === 'from'))) c[k] = ch(c[k]);
     if (c.op === 'merge' && c.kind === 'thread') { c.from = findRef(s.threads, raw.from); c.into = findRef(s.threads, c.into); }
     else if (c.op === 'merge') c.into = ch(c.into);
-    for (const k of ['owners', 'members', 'who']) if (Array.isArray(c[k])) c[k] = c[k].map(ch);
+    // A group named where people are expected stands for its members (a thread or moment of the
+    // whole group); a secret can be a group's own.
+    const groupOf = (r) => { const id = findRef(s.groups, r, (g) => [g.name]); return s.groups[id] ? s.groups[id] : null; };
+    const people = (list) => [...new Set(list.flatMap((r) => { const g = !s.chars[ch(r)] && groupOf(r); return g ? g.members : [ch(r)]; }))];
+    for (const k of ['owners', 'who']) if (Array.isArray(c[k])) c[k] = people(c[k]);
+    if (Array.isArray(c.members)) c.members = c.members.map(ch);
+    if (c.op === 'addThread' && !(c.owners || []).length && c.group && groupOf(c.group)) c.owners = groupOf(c.group).members.slice();
+    if (c.op === 'addSecret' && typeof c.owner === 'string' && !s.chars[c.owner] && groupOf(c.owner)) c.owner = groupOf(c.owner).id;
     if (c.thread) c.thread = findRef(s.threads, c.thread, (t) => [t.text]);
     if (c.secret) c.secret = findRef(s.secrets, c.secret, (x) => [x.text]);
     if (c.group) c.group = findRef(s.groups, c.group, (g) => [g.name]);
@@ -1379,11 +1389,29 @@
     return c;
   }
 
+  // The people a change refers to that are not in the state yet: added as characters (named as the
+  // keeper wrote them). Only what looks like a name (no symbols, not a group's or thread's ID).
+  function newPeople(s, c) {
+    const refs = [];
+    const single = { view: ['from', 'to'], bond: ['a', 'b'], set: ['char'], note: ['char'], knows: ['who'], join: ['char'], leave: ['char'], addSecret: ['owner'] }[c.op] || [];
+    for (const k of single) if (typeof c[k] === 'string') refs.push(c[k]);
+    for (const k of { addThread: ['owners'], moment: ['who'], addGroup: ['members'], joinAll: ['chars'] }[c.op] || []) if (Array.isArray(c[k])) refs.push(...c[k].filter((x) => typeof x === 'string'));
+    const out = [];
+    for (const r of refs) {
+      const t = r.trim();
+      if (!/^[\p{L}][\p{L}\p{N}'’. -]{0,40}$/u.test(t) || s.chars[t] || s.groups[t] || s.threads[t] || s.secrets[t]) continue;
+      if (Object.values(s.chars).some((x) => [x.name].concat(x.aliases).some((n) => normText(n) === normText(t)))) continue;
+      const name = /[A-Z\s]/.test(t) ? t : t.split(/[-_ ]+/).map((w) => w[0].toUpperCase() + w.slice(1)).join(' ');
+      if (!out.some((o) => o.id === slug(t))) out.push({ op: 'addChar', id: slug(t), name, kind: 'person', at: c.at, type: 'event', certainty: 'inferred', by: 'keeper', mentioned: true });
+    }
+    return out;
+  }
+
   // Applies one request's changes: each is checked against the state as it is at that point
   // (so a thread added earlier in the same answer can be closed later in it). Repeats of a
   // change already applied are skipped. All accepted changes go in together or none do.
   // ctx: { maxAt, replyText(at), run }. Returns { state, accepted, rejected, repeated, log }.
-  const changeKey = (c) => JSON.stringify(Object.keys(c).filter((k) => k !== 'run' && k !== 'quote' && k !== 'how' && k !== 'key').sort().map((k) => [k, c[k]]));
+  const changeKey = (c) => JSON.stringify(Object.keys(c).filter((k) => k !== 'run' && k !== 'quote' && k !== 'how' && k !== 'seenKey').sort().map((k) => [k, c[k]]));
   function applyChanges(state, changes, ctx = {}) {
     const s = JSON.parse(JSON.stringify(state || emptyState()));
     const accepted = [], rejected = [], repeated = [], log = [];
@@ -1395,6 +1423,18 @@
       for (const raw of ordered) {
         const c = readChange(s, raw);
         if (c.op === 'known') { repeated.push(raw); continue; }
+        // Someone a change is about but who is not in the state yet becomes a character, as the
+        // story mentions them (the keeper need not add everyone first).
+        for (const add of newPeople(s, c)) {
+          const k = changeKey(add);
+          if (s.seen[k] || changeProblem(s, add, ctx)) continue;
+          add.id = applyChange(s, add);
+          for (const key of ['char', 'from', 'to', 'a', 'b', 'who', 'owner']) if (typeof c[key] === 'string' && slug(c[key]) === add.id && !s.chars[c[key]]) c[key] = add.id;
+          for (const key of ['owners', 'who', 'members', 'chars']) if (Array.isArray(c[key])) c[key] = c[key].map((x) => (typeof x === 'string' && slug(x) === add.id && !s.chars[x] ? add.id : x));
+          s.seen[k] = 1;
+          accepted.push(add);
+          log.push(Object.assign({ run: ctx.run || '' }, add, { seenKey: k }));
+        }
         const key = changeKey(c);
         if (s.seen[key]) { repeated.push(c); continue; }
         const why = changeProblem(s, c, ctx);
@@ -1404,7 +1444,7 @@
         if (/^add/.test(c.op) || c.op === 'moment') c.id = id;
         s.seen[key] = 1;
         accepted.push(c);
-        log.push(Object.assign({ run: ctx.run || '' }, c, { key }));
+        log.push(Object.assign({ run: ctx.run || '' }, c, { seenKey: key }));
       }
     } catch (e) {
       return { state, accepted: [], rejected: (changes || []).map((c) => [c, 'could not be applied: ' + (e.message || e)]), repeated: [], log: [], failed: true };
@@ -1418,7 +1458,7 @@
     for (const c of log || []) {
       if (before != null && c.at >= before) continue;
       applyChange(s, c);
-      s.seen[c.key || changeKey(c)] = 1;
+      s.seen[c.seenKey || changeKey(c)] = 1;
     }
     return s;
   }
@@ -1697,7 +1737,7 @@
     const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
     if (force) {
-      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = [];
+      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = [];
     }
     const done = new Set(chat.log.map((e) => e.id));
     const todo = replies.filter((r) => !done.has(r.id));
@@ -1804,7 +1844,7 @@
   function statePinned(chat) {
     const s = chat.state || emptyState();
     const now = chat.log.length;
-    const name = (id) => (s.chars[id] ? s.chars[id].name : id);
+    const name = (id) => (s.chars[id] ? s.chars[id].name : s.groups[id] ? s.groups[id].name : id);
     const live = (items) => (items || []).filter((i) => !i.retired);
     const out = [];
     if (chat.pinned && chat.pinned.trim()) out.push('## Must remember\n' + chat.pinned.trim());

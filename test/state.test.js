@@ -239,17 +239,55 @@ test('the keeper\'s own wording is read leniently: "character", names instead of
   assert.strictEqual(c.state.threads.signing.status, 'done');
 });
 
-test('nothing refers to what does not exist; replies outside what was read are refused', () => {
+test('someone mentioned for the first time becomes a character; threads, secrets and groups that do not exist are refused; replies outside what was read too', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));
   const r = c.apply([
-    { op: 'addThread', owners: ['ghost'], text: 'x', at: 1 },
+    { op: 'addThread', owners: ['Yuna'], text: 'x', at: 1 },
+    { op: 'view', from: 'ren', to: 'Old Bram', part: 'feelings', text: 'x', at: 1 },
     { op: 'step', thread: 'nope', text: 'x', at: 1 },
-    { op: 'view', from: 'ren', to: 'ghost', part: 'feelings', text: 'x', at: 1 },
+    { op: 'knows', secret: 'nope', who: 'ren', at: 1, quote: 'a' },
+    { op: 'group', group: 'nope', part: 'dynamic', text: 'x', at: 1 },
+    { op: 'view', from: 'ren', to: '-', part: 'feelings', text: 'x', at: 1 },
     { op: 'note', char: 'ren', field: 'skills', text: 'x', at: 9 },
     { op: 'fly', at: 1 }]);
-  assert.strictEqual(r.accepted.length, 0);
-  assert.strictEqual(r.rejected.length, 5, why(r));
+  assert(c.state.chars.yuna && c.state.chars['old-bram'] && c.state.chars['old-bram'].name === 'Old Bram', Object.keys(c.state.chars).join());
+  assert(Object.values(c.state.threads).some((t) => t.owners[0] === 'yuna'));
+  assert.strictEqual(r.rejected.length, 6, why(r));
+});
+
+test('a group can own a secret and a thread; a group named among people stands for its members', () => {
+  const c = story(['The band hid the tapes.']);
+  c.apply(cast('Ana', 'Bo').concat([{ op: 'addGroup', id: 'band', name: 'The Band', members: ['ana', 'bo'], at: 1 }]));
+  const r = c.apply([{ op: 'addSecret', id: 'tapes', owner: 'band', text: 'they hid the tapes', at: 1 },
+    { op: 'addThread', id: 'tour', group: 'The Band', text: 'go on tour', at: 1 },
+    { op: 'moment', who: ['band'], text: 'the band hid the tapes', at: 1 }]);
+  assert.strictEqual(r.accepted.length, 3, why(r));
+  assert.deepStrictEqual(c.state.threads.tour.owners, ['ana', 'bo']);
+  assert.deepStrictEqual(c.state.moments[0].who, ['ana', 'bo']);
+  assert.strictEqual(c.state.secrets.tapes.owner, 'band');
+});
+
+test('a world fact keeps its own name in the history (a rewind or replay gives it back unchanged)', () => {
+  const c = story(['It is winter in the city.']);
+  c.apply([{ op: 'world', key: 'season', text: 'winter', at: 1 }, { op: 'world', key: 'city', text: 'winter', at: 1 }]);
+  assert.deepStrictEqual(Object.keys(c.state.world).sort(), ['city', 'season']);
+  assert.strictEqual(c.stateLog[0].key, 'season');
+  assert.deepStrictEqual(Object.keys(lib.replayState(c.stateLog).world).sort(), ['city', 'season']);
+});
+
+test('a group added as a "character" becomes the group, not a character', () => {
+  const c = story(['a']);
+  c.apply([{ op: 'addChar', id: 'band', name: 'The Band', kind: 'group', at: 1 }, { op: 'addGroup', id: 'band', name: 'The Band', members: ['Ana'], at: 1 }]);
+  assert(!c.state.chars.band && c.state.groups.band && c.state.groups.band.members.includes('ana'));
+});
+
+test('naming a new trait (its ID and text) adds it', () => {
+  const c = story(['a']);
+  c.apply(cast('Ren'));
+  const r = c.apply([{ op: 'note', char: 'ren', field: 'likes', item: 'polish-poetry', text: 'reads Polish poetry', at: 1 }]);
+  assert.strictEqual(r.accepted.length, 1, why(r));
+  assert.strictEqual(c.state.chars.ren.fields.likes[0].id, 'polish-poetry');
 });
 
 // ---- Phase 2: reading replies into the state (with a fake keeper), rewinds, the pinned message ----

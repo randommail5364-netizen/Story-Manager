@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.1.0
+// @version      4.1.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1298,6 +1298,62 @@
     }
   }
 
+  // The keeper's wording, read leniently before the checks: kinds, fields and statuses in other
+  // words ("character", "location", "completed"), and characters, threads, secrets, groups and
+  // moments named by their name or a differently written ID instead of their exact ID.
+  const SYNONYMS = {
+    kind: { character: 'person', human: 'person', woman: 'person', man: 'person', girl: 'person', boy: 'person', people: 'person', location: 'place', building: 'place', room: 'place', object: 'item', thing: 'item', organization: 'group', organisation: 'group', band: 'group', team: 'group', animal: 'creature', pet: 'creature' },
+    threadKind: { plan: 'goal', wish: 'goal', aim: 'goal', vow: 'promise', commitment: 'promise', deal: 'promise', event: 'appointment', date: 'appointment', meeting: 'appointment', plan_event: 'appointment', question: 'mystery', secret: 'mystery', unknown: 'mystery' },
+    status: { open: 'active', ongoing: 'active', 'in progress': 'active', 'in-progress': 'active', pending: 'waiting', postponed: 'waiting', paused: 'waiting', completed: 'done', complete: 'done', resolved: 'done', fulfilled: 'done', achieved: 'done', kept: 'done', abandoned: 'cancelled', dropped: 'cancelled', canceled: 'cancelled', broken: 'failed' },
+    field: { location: 'where', place: 'where', whereabouts: 'where', activity: 'doing', action: 'doing', mood: 'feeling', emotion: 'feeling', emotions: 'feeling', 'emotional state': 'feeling', emotional_state: 'feeling', state: 'feeling', want: 'wants', desire: 'wants', desires: 'wants', goal: 'wants', goals: 'wants',
+      trait: 'personality', traits: 'personality', temperament: 'personality', value: 'values', motivation: 'motivations', ambition: 'motivations', ambitions: 'motivations', fear: 'fears', insecurities: 'fears', insecurity: 'fears', conflict: 'conflicts', speech: 'style', voice: 'style', communication: 'style', habits: 'patterns', habit: 'patterns', behaviour: 'patterns', behavior: 'patterns',
+      skill: 'skills', abilities: 'skills', ability: 'skills', like: 'likes', dislike: 'dislikes', boundary: 'boundaries', limits: 'boundaries', history: 'backstory', background: 'backstory', past: 'backstory', age: 'basics', role: 'basics', job: 'basics', occupation: 'basics', identity: 'basics', looks: 'appearance', clothing: 'appearance', change: 'development', growth: 'development', arc: 'development' },
+    part: { feeling: 'feelings', emotions: 'feelings', love: 'feelings', thoughts: 'thinks', perception: 'thinks', sees: 'thinks', opinion: 'thinks', intention: 'intends', intentions: 'intends', plans: 'intends', status: 'stands', current: 'stands', moment: 'history', past: 'history', relationship: 'stands' },
+    know: { know: 'knows', learned: 'knows', told: 'knows', suspect: 'suspects', suspicion: 'suspects', believe: 'believes', belief: 'believes', thinks: 'believes' },
+    type: { fact: 'event', happened: 'event', action: 'event', plan: 'intention', intent: 'intention', wish: 'intention', opinion: 'belief', thought: 'belief', guess: 'suspicion', possibility: 'hypothetical' },
+    certainty: { certain: 'explicit', stated: 'explicit', implied: 'inferred', implicit: 'inferred', likely: 'inferred', unsure: 'uncertain', maybe: 'uncertain' },
+  };
+  const syn = (table, v) => { if (typeof v !== 'string') return v; const k = v.trim().toLowerCase(); return SYNONYMS[table][k] || SYNONYMS[table][k.replace(/\s+/g, ' ')] || k; };
+  function findRef(map, ref, names) {
+    if (ref == null || typeof ref !== 'string') return ref;
+    if (map[ref]) return ref;
+    const low = ref.trim().toLowerCase();
+    if (map[low]) return low;
+    const sl = slug(ref);
+    if (map[sl]) return sl;
+    if (names) for (const [id, x] of Object.entries(map)) if (names(x).some((n) => normText(n) === normText(ref))) return id;
+    return ref;
+  }
+  function readChange(s, raw) {
+    const c = Object.assign({}, raw);
+    if (typeof c.op === 'string') c.op = c.op.trim();
+    if (c.at != null) c.at = Number(c.at);
+    // New IDs written the same way as the ones the state makes ("Jacek" → "jacek").
+    if ((/^add/.test(c.op) || c.op === 'moment') && typeof c.id === 'string' && c.id.trim()) c.id = slug(c.id);
+    if (c.type) c.type = syn('type', c.type);
+    if (c.certainty) c.certainty = syn('certainty', c.certainty);
+    if (c.op === 'addChar' && c.kind) c.kind = syn('kind', c.kind);
+    if (c.op === 'addThread' && c.kind) c.kind = syn('threadKind', c.kind);
+    if (c.status) c.status = syn('status', c.status);
+    if (c.field) c.field = syn('field', c.field);
+    if (c.part && (c.op === 'view' || c.op === 'bond')) c.part = syn('part', c.part);
+    if (c.op === 'knows' && c.kind) c.kind = syn('know', c.kind);
+    if (c.level) c.level = String(c.level).trim().toLowerCase();
+    const charNames = (x) => [x.name].concat(x.aliases || []);
+    const ch = (r) => findRef(s.chars, r, charNames);
+    for (const k of ['char', 'from', 'to', 'a', 'b', 'owner', 'who']) if (typeof c[k] === 'string' && !(c.op === 'merge' && c.kind === 'thread' && (k === 'from'))) c[k] = ch(c[k]);
+    if (c.op === 'merge' && c.kind === 'thread') { c.from = findRef(s.threads, raw.from); c.into = findRef(s.threads, c.into); }
+    else if (c.op === 'merge') c.into = ch(c.into);
+    for (const k of ['owners', 'members', 'who']) if (Array.isArray(c[k])) c[k] = c[k].map(ch);
+    if (c.thread) c.thread = findRef(s.threads, c.thread, (t) => [t.text]);
+    if (c.secret) c.secret = findRef(s.secrets, c.secret, (x) => [x.text]);
+    if (c.group) c.group = findRef(s.groups, c.group, (g) => [g.name]);
+    if (c.moment) c.moment = findRef(Object.fromEntries(s.moments.map((m) => [m.id, m])), c.moment, (m) => [m.text]);
+    if (c.owners && typeof c.owners === 'string') c.owners = [ch(c.owners)];
+    if (c.op === 'moment' && typeof c.who === 'string') c.who = [c.who];
+    return c;
+  }
+
   // Applies one request's changes: each is checked against the state as it is at that point
   // (so a thread added earlier in the same answer can be closed later in it). Repeats of a
   // change already applied are skipped. All accepted changes go in together or none do.
@@ -1308,7 +1364,7 @@
     const accepted = [], rejected = [], repeated = [], log = [];
     try {
       for (const raw of changes || []) {
-        const c = Object.assign({}, raw);
+        const c = readChange(s, raw);
         const key = changeKey(c);
         if (s.seen[key]) { repeated.push(c); continue; }
         const why = changeProblem(s, c, ctx);
@@ -1492,6 +1548,8 @@
     }
     chat.stateReport = { at: Date.now(), replies: first === last ? 'reply ' + first : 'replies ' + first + '–' + last, applied: r.accepted.length, repeated: r.repeated.length,
       rejected: r.rejected.slice(0, 40).map(([c, why]) => [JSON.stringify(c).slice(0, 300), why]) };
+    // Every refused change, for checking what the keeper gets wrong (the newest 1,000; not part of the memory).
+    chat.stateRefused = (chat.stateRefused || []).concat(r.rejected.map(([c, why]) => ({ why, change: c }))).slice(-1000);
     return r;
   }
 
@@ -8365,6 +8423,7 @@
       memory: chat.memory || '', pinnedNote: chat.pinned || '',
       entries: (chat.entries || []).map((e) => ({ name: e.name, kind: e.kind, aliases: e.aliases || [], text: e.text, pinText: e.pinText || '', miniText: e.miniText || '' })),
       pinnedMessage: pinned,
+      state: chat.state || null, stateLog: chat.stateLog || [], stateReport: chat.stateReport || null, stateRefused: chat.stateRefused || [],
     };
   }
   function exportForTesting() {

@@ -221,6 +221,22 @@ test('undo one keeper request', () => {
   assert(!(c.state.chars.ren.fields.skills || []).length && c.state.chars.ren);
 });
 
+test('the keeper\'s own wording is read leniently: "character", names instead of IDs, "completed", "location"', () => {
+  const c = story(['Jacek met Chaewon at the signing.', 'They finally went to the signing together, as promised.']);
+  const r = c.apply([
+    { op: 'addChar', id: 'Jacek', name: 'Jacek', kind: 'character', at: 1 },
+    { op: 'addChar', name: 'Chaewon', kind: 'Human', at: 1 },
+    { op: 'set', char: 'Jacek', field: 'location', text: 'the signing hall', at: 1 },
+    { op: 'view', from: 'Chaewon', to: 'jacek', part: 'feeling', text: 'obsessed with him', at: 1 },
+    { op: 'addThread', id: 'signing', owners: 'Chaewon', kind: 'plan', text: 'go to the signing with Jacek', at: 1, type: 'fact' },
+    { op: 'status', thread: 'Signing', status: 'Completed', at: 2, quote: 'finally went to the signing together' }]);
+  assert.strictEqual(r.accepted.length, 6, why(r));
+  assert.strictEqual(c.state.chars.jacek.kind, 'person');
+  assert.strictEqual(c.state.chars.jacek.fields.where[0].text, 'the signing hall');
+  assert(c.state.chars.chaewon.views.jacek.feelings);
+  assert.strictEqual(c.state.threads.signing.status, 'done');
+});
+
 test('nothing refers to what does not exist; replies outside what was read are refused', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));

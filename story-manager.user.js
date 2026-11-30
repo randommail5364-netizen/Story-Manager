@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.3.2
+// @version      4.3.3
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1358,6 +1358,15 @@
     if (c.status) c.status = syn('status', c.status);
     if (c.field) c.field = syn('field', c.field);
     if (c.part && (c.op === 'view' || c.op === 'bond')) c.part = syn('part', c.part);
+    // A lasting trait, or where two people stand, is never "someone believes / plans it": marked
+    // that way it is the keeper's own conclusion, so it is an inference (a trait then counts once a
+    // second reply shows it too).
+    if ((c.op === 'note' || (c.op === 'set' && LASTING_FIELDS.includes(c.field)) || (c.op === 'bond' && c.part === 'stands')) && (c.type === 'belief' || c.type === 'intention' || c.type === 'suspicion')) {
+      c.type = 'event';
+      c.certainty = 'inferred';
+    }
+    // Trust, feelings, what one thinks or intends belong to one side: on a bond they are A's view of B.
+    if (c.op === 'bond' && VIEW_PARTS.has(c.part)) { c.op = 'view'; c.from = c.a; c.to = c.b; delete c.a; delete c.b; }
     // "note" on a one-value field is a "set", and "set" on a list is a "note".
     if (c.op === 'note' && SINGLE_FIELDS.has(c.field) && !c.item) c.op = 'set';
     else if (c.op === 'set' && c.field && CHAR_FIELDS.has(c.field) && !SINGLE_FIELDS.has(c.field)) c.op = 'note';
@@ -1753,7 +1762,7 @@
       'THIS REQUEST IS A REVIEW, not new replies. You get the whole state, the story so far by chapter, and the original text of the replies since the last review.',
       'Compare the state with those replies and fix it:',
       '- Add what the state is missing from these replies: people, lasting traits the story shows, relationships (each side), threads, secrets and who knows them, important moments.',
-      '- Merge entries that are the same person, group or thread (written differently, or a duplicate).',
+      '- Merge entries that are the same person, group or thread (written differently, or a duplicate). Check every pair of open threads of the same people: two for one plan or promise (e.g. a plan and its start date, a favour and its follow-up) are one — merge them.',
       '- Update or drop what these replies show is no longer true (where people are, feelings, likes, relationships).',
       '- Close a thread only if these replies show it was done, failed or cancelled (with a quote). A thread nobody mentions stays open.',
       '- Fix a wrong owner, a wrong group description, or text written as an id.',

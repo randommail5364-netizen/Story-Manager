@@ -114,8 +114,17 @@ test('where they are now is replaced; lasting facts need something that happened
   c.apply([{ op: 'set', char: 'ren', field: 'where', text: 'the capital', at: 2 }]);
   const live = c.state.chars.ren.fields.where.filter((i) => !i.retired);
   assert.deepStrictEqual(live.map((i) => i.text), ['the capital']);
-  const r = c.apply([{ op: 'note', char: 'ren', field: 'skills', text: 'swordsmanship', at: 2, type: 'belief' }]);
-  assert(/need something that happened/.test(why(r)), why(r));
+  // A lasting thing marked "belief" is the keeper's own conclusion: kept as an inference.
+  c.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'brave', at: 2, type: 'belief' }]);
+  const brave = c.state.chars.ren.fields.personality[0];
+  assert.strictEqual(brave.certainty, 'inferred');
+  assert(!lib.established(brave));
+  // Shared history still needs something that happened.
+  c.apply(cast('Ilse'));
+  assert(/needs something that happened/.test(why(c.apply([{ op: 'bond', a: 'ren', b: 'ilse', part: 'history', text: 'x', at: 2, type: 'belief' }]))));
+  // Trust on a bond is one side's view.
+  c.apply([{ op: 'bond', a: 'ilse', b: 'ren', part: 'trust', text: 'trusts him fully', at: 2 }]);
+  assert(c.state.chars.ilse.views.ren.trust);
   // ("set" on a list is read as "note": it adds, it does not replace.)
   c.apply([{ op: 'set', char: 'ren', field: 'skills', text: 'archery', at: 2 }]);
   assert(c.state.chars.ren.fields.skills.some((i) => i.text === 'archery'));

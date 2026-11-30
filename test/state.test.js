@@ -303,6 +303,25 @@ test('something planned and done in the same reply closes', () => {
   assert.strictEqual(c.apply([{ op: 'status', thread: 'special', status: 'done', at: 1, quote: 'released it that night' }]).accepted.length, 1);
 });
 
+test('merging with "to" as the target; merging again later is a repeat, not a refusal', () => {
+  const c = story(['a', 'b', 'c']);
+  c.apply(cast('Ren').concat([{ op: 'addThread', id: 'essay', owners: ['ren'], text: 'finish the essay', at: 1 }, { op: 'addThread', id: 'essay-2', owners: ['ren'], text: 'write the essay', at: 2 },
+    { op: 'addChar', id: 'renn', name: 'Renn', at: 2 }]));
+  let r = c.apply([{ op: 'merge', kind: 'thread', from: 'essay-2', to: 'essay', at: 3 }, { op: 'merge', from: 'renn', to: 'ren', at: 3 }]);
+  assert.strictEqual(r.accepted.length, 2, why(r));
+  assert(!c.state.threads['essay-2'] && !c.state.chars.renn && c.state.chars.ren.aliases.includes('Renn'));
+  r = c.apply([{ op: 'merge', kind: 'thread', from: 'essay-2', into: 'essay', at: 3, how: 'again' }, { op: 'merge', kind: 'char', from: 'renn', into: 'ren', at: 3, how: 'again' }]);
+  assert.strictEqual(r.rejected.length, 0, why(r));
+});
+
+test('dropping where/feeling: the current value is no longer true', () => {
+  const c = story(['a', 'b']);
+  c.apply(cast('Ren'));
+  c.apply([{ op: 'set', char: 'ren', field: 'where', text: 'at the party', at: 1 }]);
+  assert.strictEqual(c.apply([{ op: 'drop', char: 'ren', field: 'where', at: 2 }]).accepted.length, 1);
+  assert(!c.state.chars.ren.fields.where.some((i) => !i.retired));
+});
+
 test('naming a new trait (its ID and text) adds it', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));

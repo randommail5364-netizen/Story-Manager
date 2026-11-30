@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.3.0
+// @version      4.3.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1078,12 +1078,16 @@
         if (!x) return 'no such character';
         if (!CHAR_FIELDS.has(c.field)) return 'unknown field "' + c.field + '"';
         if (c.op === 'set' && !SINGLE_FIELDS.has(c.field)) return '"' + c.field + '" is a list: use note';
-        if (c.op !== 'set' && SINGLE_FIELDS.has(c.field)) return '"' + c.field + '" has one value: use set';
+        if (c.op === 'note' && SINGLE_FIELDS.has(c.field)) return '"' + c.field + '" has one value: use set';
         if (c.op !== 'drop' && !c.item && !String(c.text || '').trim()) return 'no text';
         if (NOW_FIELDS.includes(c.field)) { if (c.field !== 'wants' && type === 'intention') return 'a plan, not how things are'; }
         else if (!event && by !== 'user') return 'lasting things need something that happened';
         const items = x.fields[c.field] || [];
-        if (c.op === 'drop') { const it = items.find((i) => i.id === c.item && !i.retired); return it ? guarded(it) : 'no such item'; }
+        if (c.op === 'drop') {
+          // (On a one-value field, "drop" means its current value is no longer true.)
+          const it = SINGLE_FIELDS.has(c.field) && !c.item ? items.find((i) => !i.retired) : items.find((i) => i.id === c.item && !i.retired);
+          return it ? guarded(it) : 'no such item';
+        }
         if (c.op === 'note' && c.item && !c.text) { const it = items.find((i) => i.id === c.item && !i.retired); if (!it) return 'no such item'; }
         if (c.op === 'set') { const cur = items.find((i) => !i.retired); if (cur) return guarded(cur); }
         return '';
@@ -1223,7 +1227,12 @@
         items.push(mark(Object.assign({ id, text: String(c.text), from: [c.at] }, c.certainty === 'inferred' ? { certainty: 'inferred' } : {})));
         return id;
       }
-      case 'drop': { const it = s.chars[c.char].fields[c.field].find((i) => i.id === c.item); it.retired = c.at; return c.item; }
+      case 'drop': {
+        const items = s.chars[c.char].fields[c.field];
+        const it = SINGLE_FIELDS.has(c.field) && !c.item ? items.find((i) => !i.retired) : items.find((i) => i.id === c.item);
+        it.retired = c.at;
+        return it.id;
+      }
       case 'view': {
         const v = s.chars[c.from].views[c.to] || (s.chars[c.from].views[c.to] = {});
         v[c.part] = mark({ text: String(c.text), type: c.type || 'event' });
@@ -1290,6 +1299,7 @@
           return c.into;
         }
         const a = s.chars[c.from], b = s.chars[c.into];
+        (b.mergedFrom || (b.mergedFrom = [])).push(c.from);
         for (const n of [a.name].concat(a.aliases)) if (!b.aliases.some((x) => normText(x) === normText(n)) && normText(n) !== normText(b.name)) b.aliases.push(n);
         for (const [f, items] of Object.entries(a.fields)) b.fields[f] = (b.fields[f] || []).concat(items);
         for (const [o, v] of Object.entries(a.views)) if (!b.views[o]) b.views[o] = v;
@@ -1375,9 +1385,16 @@
     if (c.level) c.level = String(c.level).trim().toLowerCase();
     const charNames = (x) => [x.name].concat(x.aliases || []);
     const ch = (r) => findRef(s.chars, r, charNames);
-    for (const k of ['char', 'from', 'to', 'a', 'b', 'owner', 'who']) if (typeof c[k] === 'string' && !(c.op === 'merge' && c.kind === 'thread' && (k === 'from'))) c[k] = ch(c[k]);
-    if (c.op === 'merge' && c.kind === 'thread') { c.from = findRef(s.threads, raw.from); c.into = findRef(s.threads, c.into); }
+    for (const k of ['char', 'from', 'to', 'a', 'b', 'owner', 'who']) if (typeof c[k] === 'string' && c.op !== 'merge') c[k] = ch(c[k]);
+    if (c.op === 'merge' && c.kind === 'char') c.from = ch(c.from);
+    // A merge's target: "into" (or "to": "merge A to B" means the same).
+    if (c.op === 'merge' && !c.into && c.to) { c.into = c.to; delete c.to; }
+    if (c.op === 'merge' && !c.kind) c.kind = s.threads[findRef(s.threads, c.from)] ? 'thread' : 'char';
+    if (c.op === 'merge' && c.kind === 'thread') { c.from = findRef(s.threads, raw.from, (t) => [t.text]); c.into = findRef(s.threads, c.into, (t) => [t.text]); }
+    // Merging what was already merged (a later review asking again): a repeat.
+    if (c.op === 'merge' && c.kind === 'thread' && !s.threads[c.from] && Object.values(s.threads).some((t) => (t.mergedFrom || []).includes(c.from))) return { op: 'known', at: c.at };
     else if (c.op === 'merge') c.into = ch(c.into);
+    if (c.op === 'merge' && c.kind === 'char' && ((!s.chars[c.from] && Object.values(s.chars).some((x) => (x.mergedFrom || []).includes(c.from))) || (c.from && c.from === c.into && s.chars[c.from]))) return { op: 'known', at: c.at };
     // A group named where people are expected stands for its members (a thread or moment of the
     // whole group); a secret can be a group's own.
     const groupOf = (r) => { const id = findRef(s.groups, r, (g) => [g.name]); return s.groups[id] ? s.groups[id] : null; };
@@ -1617,7 +1634,7 @@
     'You answer through the record_changes tool. Every change has every field; leave the ones a change does not use empty ("" or []).',
     'In that format: "people" holds the owners of a thread, the members of a group, or who is in a moment; "char" is the one character a change is about',
     '(for "knows": who knows; for "addSecret": whose secret; for "view": "char" is who feels it and "to" is about whom; for "bond": "char" and "to" are the two;',
-    'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"; for "addSecret": "char" is whose secret it is and "people" everyone else who already knows it, e.g. the others who were there). For "merge" give "kind" ("thread" or "char"), "from" and "into".',
+    'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"; for "addSecret": "char" is whose secret it is and "people" everyone else who already knows it, e.g. the others who were there). For "merge" give "kind" ("thread" or "char"), "from" (the duplicate) and "into" (the one to keep); leave "to" empty.',
   ].join('\n');
   // The flat strict change → the change the state's checks read (unused fields dropped).
   function fromStrict(x) {

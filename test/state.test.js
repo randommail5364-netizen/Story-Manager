@@ -55,10 +55,10 @@ test('a suggestion, a plan or something uncertain never closes a thread; a hypot
 
 test('a close needs a quote that is really in the cited reply, after the thread began', () => {
   const c = story(['Ren swore he would find the forger.', 'Ren questioned the ink seller.', 'Ren caught the forger at the docks.']);
-  c.apply(cast('Ren').concat([{ op: 'addThread', id: 'forger', owners: ['ren'], text: 'find the forger', level: 'major', at: 1 }]));
+  c.apply(cast('Ren').concat([{ op: 'addThread', id: 'forger', owners: ['ren'], text: 'find the forger', level: 'major', at: 2 }]));
   assert(/no quote/.test(why(c.apply([{ op: 'status', thread: 'forger', status: 'done', at: 3 }]))));
   assert(/not in that reply/.test(why(c.apply([{ op: 'status', thread: 'forger', status: 'done', at: 2, quote: 'caught the forger at the docks' }]))));
-  assert(/not after/.test(why(c.apply([{ op: 'status', thread: 'forger', status: 'done', at: 1, quote: 'swore he would find the forger' }]))));
+  assert(/before the thread/.test(why(c.apply([{ op: 'status', thread: 'forger', status: 'done', at: 1, quote: 'swore he would find the forger' }]))));
   assert.strictEqual(c.apply([{ op: 'status', thread: 'forger', status: 'done', at: 3, quote: 'caught the forger at the docks' }]).accepted.length, 1);
 });
 
@@ -86,10 +86,10 @@ test('relationships have two sides: a one-sided crush stays one-sided', () => {
   assert(/friend/.test(c.state.chars.ren.views.mira.feelings.text));
 });
 
-test('one odd reaction is not a personality: a trait counts after two different replies', () => {
+test('one odd reaction is not a personality: an inferred trait counts after two different replies; a stated one at once', () => {
   const c = story(['Ren snapped at the waiter.', 'Ren was patient with the children.', 'Ren snapped at his sister too.']);
   c.apply(cast('Ren'));
-  c.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'short-tempered', at: 1 }]);
+  c.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'short-tempered', at: 1, certainty: 'inferred' }]);
   const item = () => c.state.chars.ren.fields.personality[0];
   assert(!lib.established(item()));
   c.apply([{ op: 'note', char: 'ren', field: 'personality', item: item().id, at: 3 }]);
@@ -97,9 +97,14 @@ test('one odd reaction is not a personality: a trait counts after two different 
   // Repeating the same reply does not count twice.
   const c2 = story(['x', 'y']);
   c2.apply(cast('Ren'));
-  c2.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'short-tempered', at: 1 }]);
-  c2.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'Short-tempered.', at: 1, how: 'again' }]);
+  c2.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'short-tempered', at: 1, certainty: 'inferred' }]);
+  c2.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'Short-tempered.', at: 1, how: 'again', certainty: 'inferred' }]);
   assert(!lib.established(c2.state.chars.ren.fields.personality[0]));
+  // The story saying it outright ("Ren had a short temper") counts at once.
+  const c3 = story(['Ren had a famously short temper.']);
+  c3.apply(cast('Ren'));
+  c3.apply([{ op: 'note', char: 'ren', field: 'personality', text: 'short-tempered', at: 1, certainty: 'explicit' }]);
+  assert(lib.established(c3.state.chars.ren.fields.personality[0]));
 });
 
 test('where they are now is replaced; lasting facts need something that happened', () => {
@@ -282,6 +287,22 @@ test('a group added as a "character" becomes the group, not a character', () => 
   assert(!c.state.chars.band && c.state.groups.band && c.state.groups.band.members.includes('ana'));
 });
 
+test('"now" is one moment: a newer reply\'s where/doing/feeling replaces the older ones; the same reply\'s stand together', () => {
+  const c = story(['a', 'b', 'c']);
+  c.apply(cast('Ren'));
+  c.apply([{ op: 'set', char: 'ren', field: 'where', text: 'in bed', at: 1 }, { op: 'set', char: 'ren', field: 'doing', text: 'falling asleep', at: 1 }]);
+  c.apply([{ op: 'set', char: 'ren', field: 'where', text: 'at the market', at: 3 }]);
+  const live = (f) => (c.state.chars.ren.fields[f] || []).filter((i) => !i.retired).map((i) => i.text);
+  assert.deepStrictEqual(live('where'), ['at the market']);
+  assert.deepStrictEqual(live('doing'), []);
+});
+
+test('something planned and done in the same reply closes', () => {
+  const c = story(['They planned the special and released it that night.']);
+  c.apply(cast('Ana').concat([{ op: 'addThread', id: 'special', owners: ['ana'], text: 'release the special', at: 1 }]));
+  assert.strictEqual(c.apply([{ op: 'status', thread: 'special', status: 'done', at: 1, quote: 'released it that night' }]).accepted.length, 1);
+});
+
 test('naming a new trait (its ID and text) adds it', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));
@@ -344,14 +365,14 @@ test2('an unreadable answer is asked for once more; twice unreadable fails witho
 test2('the keeper sees the state with its IDs: open threads, closed ones not to add again, secrets', async () => {
   const chat = newStory();
   stub.answers.push(JSON.stringify({ summaries: [], changes: [
-    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'note', char: 'ren', field: 'personality', text: 'stubborn', at: 1 },
+    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'note', char: 'ren', field: 'personality', text: 'stubborn', at: 1, certainty: 'inferred' },
     { op: 'addThread', id: 'forger', owners: ['ren'], text: 'find the forger', level: 'major', at: 1 },
     { op: 'addThread', id: 'tea', owners: ['ren'], text: 'make tea', at: 1 },
     { op: 'status', thread: 'tea', status: 'done', quote: 'Ren made the tea for everyone', at: 2 },
     { op: 'addSecret', id: 'past', owner: 'ren', text: 'he was a thief', at: 1 }] }));
   await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }, { id: 'a2', at: 2, text: 'Ren made the tea for everyone.' }]);
   const v = P.stateView(chat);
-  assert(/\[ren\] Ren/.test(v) && /\[stubborn\] stubborn \(seen once\)/.test(v));
+  assert(/\[ren\] Ren/.test(v) && /\[stubborn\] stubborn \(inferred once/.test(v));
   assert(/OPEN THREADS\n- \[forger\]/.test(v) && /RECENTLY CLOSED[\s\S]*\[tea\] done/.test(v) && /\[past\] ren: he was a thief · ren/.test(v));
 });
 
@@ -392,7 +413,7 @@ test2('the pinned message: open threads (dormant ones still there), who knows wh
   const chat = newStory();
   stub.answers.push(JSON.stringify({ summaries: [], changes: [
     { op: 'addChar', id: 'mira', name: 'Mira', at: 1 }, { op: 'addChar', id: 'ren', name: 'Ren', at: 1 },
-    { op: 'note', char: 'ren', field: 'personality', text: 'stubborn', at: 1 }, { op: 'note', char: 'ren', field: 'skills', text: 'fencing', at: 1 },
+    { op: 'note', char: 'ren', field: 'personality', text: 'stubborn', at: 1, certainty: 'inferred' }, { op: 'note', char: 'ren', field: 'skills', text: 'fencing', at: 1 },
     { op: 'view', from: 'mira', to: 'ren', part: 'feelings', text: 'secretly in love', at: 1 },
     { op: 'addThread', id: 'old', owners: ['ren'], kind: 'promise', text: 'repay Mira', at: 1 },
     { op: 'addSecret', id: 'crush', owner: 'mira', text: 'Mira loves Ren', at: 1 },

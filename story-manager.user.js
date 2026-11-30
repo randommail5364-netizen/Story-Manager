@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.2.2
+// @version      4.2.3
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1001,7 +1001,7 @@
   // Lasting things about a character. "Trait" fields need evidence from two different replies
   // before they count (one odd reaction is a moment, not a personality); the others are facts.
   const LASTING_FIELDS = ['basics', 'appearance', 'personality', 'values', 'motivations', 'fears', 'conflicts', 'style', 'patterns', 'skills', 'likes', 'dislikes', 'boundaries', 'backstory'];
-  const TRAIT_FIELDS = new Set(['personality', 'values', 'motivations', 'fears', 'conflicts', 'style', 'patterns']);
+  const TRAIT_FIELDS = new Set(['personality', 'values', 'motivations', 'fears', 'conflicts', 'style', 'patterns']); // (see established)
   // How they are now (each holds one current value, replaced when it changes).
   const NOW_FIELDS = ['where', 'doing', 'feeling', 'wants'];
   // Fields with one value (set replaces it); the rest are lists of items (note adds, drop retires).
@@ -1033,8 +1033,9 @@
     return id;
   }
   const bondKey = (a, b) => [a, b].sort().join('|');
-  // A trait counts once two different replies showed it, or the user set it.
-  const established = (item) => item.by === 'user' || new Set(item.from).size >= 2;
+  // A trait counts when the story states it, when two different replies showed it, or when the
+  // user set it; one the keeper only inferred from a single reaction does not count yet.
+  const established = (item) => item.by === 'user' || item.certainty !== 'inferred' || new Set(item.from).size >= 2;
 
   // How a thread stands now: a long-untouched open one is dormant (still listed, never closed for it).
   function threadStatus(t, now) {
@@ -1133,7 +1134,7 @@
         if (t.by === 'user' && t.mode === 'locked' && by !== 'user') return 'locked by you';
         if (CLOSED_STATUS.has(c.status)) {
           if (!event && by !== 'user') return 'only something that happened closes a thread (this was ' + type + (cert === 'uncertain' ? ', uncertain' : '') + ')';
-          if (c.at <= (t.openedAt || 0) && by !== 'user') return 'the evidence is not after the thread was opened';
+          if (c.at < (t.openedAt || 0) && by !== 'user') return 'the evidence is from before the thread was opened';
           if (!quoteOk()) return c.quote ? 'the quote is not in that reply' : 'no quote from the reply';
         }
         return '';
@@ -1204,6 +1205,9 @@
         const x = s.chars[c.char];
         const items = x.fields[c.field] || (x.fields[c.field] = []);
         for (const i of items) if (!i.retired) i.retired = c.at;
+        // How someone is now is one moment: a newer reply's where/doing/feeling/wants makes the
+        // ones from older replies out of date (the same reply's stand together).
+        if (NOW_FIELDS.includes(c.field)) for (const f of NOW_FIELDS) for (const i of x.fields[f] || []) if (!i.retired && (i.from[0] || 0) < c.at) i.retired = c.at;
         const id = newId(Object.fromEntries(items.map((i) => [i.id, 1])), c.text);
         items.push(mark({ id, text: String(c.text), from: [c.at], type: c.type || 'event' }));
         return id;
@@ -1212,10 +1216,10 @@
         const x = s.chars[c.char];
         const items = x.fields[c.field] || (x.fields[c.field] = []);
         const same = (c.item && items.find((i) => i.id === c.item && !i.retired)) || (c.text ? items.find((i) => !i.retired && normText(i.text) === normText(c.text)) : null);
-        if (same) { if (!same.from.includes(c.at)) same.from.push(c.at); if (by === 'user') mark(same); if (c.text && by === 'user') same.text = String(c.text); return same.id; }
+        if (same) { if (!same.from.includes(c.at)) same.from.push(c.at); if (c.certainty !== 'inferred' && c.certainty !== 'uncertain') delete same.certainty; if (by === 'user') mark(same); if (c.text && by === 'user') same.text = String(c.text); return same.id; }
         const taken = Object.fromEntries(items.map((i) => [i.id, 1]));
         const id = c.item && !taken[slug(c.item)] ? slug(c.item) : newId(taken, c.text);
-        items.push(mark({ id, text: String(c.text), from: [c.at] }));
+        items.push(mark(Object.assign({ id, text: String(c.text), from: [c.at] }, c.certainty === 'inferred' ? { certainty: 'inferred' } : {})));
         return id;
       }
       case 'drop': { const it = s.chars[c.char].fields[c.field].find((i) => i.id === c.item); it.retired = c.at; return c.item; }
@@ -1527,7 +1531,7 @@
       'Rules:',
       '- Only what the new replies show. Never invent. Leave anything unknown out (no empty or guessed fields).',
       '- Nothing closes because it was not mentioned. A suggestion ("maybe we should…") or plan is not an event.',
-      '- One odd reaction is a moment, not a personality trait.',
+      '- One odd reaction is a moment, not a personality trait. For a trait, certainty "explicit" means the story states it outright; "inferred" means you concluded it from how they acted (it then counts once another reply shows it too).',
       '- Use the existing IDs; never add something the state already has (update it instead).',
       '- The user\'s own character is a character like the others.',
       '- No text outside the JSON.',
@@ -1546,7 +1550,7 @@
       for (const [f, items] of Object.entries(c.fields)) {
         const v = live(items);
         if (!v.length) continue;
-        L.push('  ' + f + ': ' + v.map((i) => (SINGLE_FIELDS.has(f) ? '' : '[' + i.id + '] ') + i.text + (TRAIT_FIELDS.has(f) && !established(i) ? ' (seen once)' : '') + (i.by === 'user' ? ' (set by the user)' : '')).join('; '));
+        L.push('  ' + f + ': ' + v.map((i) => (SINGLE_FIELDS.has(f) ? '' : '[' + i.id + '] ') + i.text + (TRAIT_FIELDS.has(f) && !established(i) ? ' (inferred once: repeat it by its id if another reply shows it)' : '') + (i.by === 'user' ? ' (set by the user)' : '')).join('; '));
       }
       for (const [o, v] of Object.entries(c.views)) L.push('  → ' + o + ': ' + Object.entries(v).map(([p, x]) => p + ': ' + x.text).join('; '));
     }
@@ -1881,10 +1885,11 @@
         }
         for (const [o, v] of Object.entries(c.views)) {
           const b = s.bonds[bondKey(c.id, o)];
+          if (!Object.keys(v).length) continue;
           L.push('- Towards ' + name(o) + ': ' + Object.entries(v).map(([p, x]) => ({ feelings: 'feels', trust: 'trust', thinks: 'sees it as', intends: 'intends' }[p] + ' ' + x.text)).join('; ') + (b && b.stands ? ' (where they stand: ' + b.stands.text + ')' : ''));
         }
-        return L.join('\n');
-      }).join('\n\n'));
+        return L.length > 1 ? L.join('\n') : '';
+      }).filter(Boolean).join('\n\n'));
     }
     const groups = Object.values(s.groups);
     if (groups.length) out.push('## Groups\n' + groups.map((g) => '- ' + g.name + ': ' + g.members.map(name).join(', ') + Object.entries(g.parts).map(([p, xs]) => '. ' + p[0].toUpperCase() + p.slice(1) + ': ' + xs.map((x) => x.text).join('; ')).join('')).join('\n'));

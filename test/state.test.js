@@ -258,7 +258,7 @@ const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel } = stub;
   const makeChapter = (...a) => stub.makeChapter(...a);
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -397,6 +397,41 @@ test2('chapters are written from the replies themselves, five at a time, in the 
 test2('the keeper answers with one-line notes (older answers with summaries still work)', () => {
   assert.deepStrictEqual(P.parseStateAnswer('{"notes":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
   assert.deepStrictEqual(P.parseStateAnswer('{"summaries":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
+});
+
+test2('the strict format: every field required, nothing extra, and its flat changes read back as normal changes', () => {
+  const tool = P.strictTool();
+  assert(tool.function.strict === true);
+  const walk = (o) => { if (o && o.type === 'object') { assert.strictEqual(o.additionalProperties, false); assert.deepStrictEqual(o.required.slice().sort(), Object.keys(o.properties).sort()); Object.values(o.properties).forEach(walk); } if (o && o.type === 'array') walk(o.items); };
+  walk(tool.function.parameters);
+  const flat = (x) => Object.assign(Object.fromEntries(Object.entries(tool.function.parameters.properties.changes.items.properties).map(([k, v]) => [k, v.type === 'array' ? [] : v.type === 'integer' ? 0 : ''])), x);
+  assert.deepStrictEqual(P.fromStrict(flat({ op: 'view', at: 3, type: 'event', certainty: 'explicit', char: 'mira', to: 'ren', part: 'feelings', text: 'loves him' })),
+    { op: 'view', at: 3, type: 'event', certainty: 'explicit', from: 'mira', to: 'ren', part: 'feelings', text: 'loves him' });
+  assert.deepStrictEqual(P.fromStrict(flat({ op: 'addThread', at: 2, type: 'event', certainty: 'explicit', id: 'trip', people: ['mira'], kind: 'promise', text: 'a trip' })).owners, ['mira']);
+  assert.strictEqual(P.fromStrict(flat({ op: 'knows', at: 2, type: 'event', certainty: 'explicit', secret: 's', char: 'ren', kind: 'knows', quote: 'x' })).who, 'ren');
+  assert.deepStrictEqual(P.fromStrict(flat({ op: 'bond', at: 2, type: 'event', certainty: 'explicit', char: 'a', to: 'b', part: 'stands', text: 'x' })), { op: 'bond', at: 2, type: 'event', certainty: 'explicit', a: 'a', b: 'b', part: 'stands', text: 'x' });
+});
+
+test2('with DeepSeek the strict format is asked for; if the API refuses it, plain JSON from then on', async () => {
+  const tool = P.strictTool();
+  const blank = Object.fromEntries(Object.entries(tool.function.parameters.properties.changes.items.properties).map(([k, v]) => [k, v.type === 'array' ? [] : v.type === 'integer' ? 0 : '']));
+  Object.assign(stub.settings, { provider: 'openai', baseUrl: 'https://api.deepseek.com/v1' });
+  const seen = [];
+  const prev = stub.callLLM;
+  stub.callLLM = async (system, user, slot, opts) => {
+    seen.push(opts.tool ? 'strict' : 'json');
+    if (seen.length === 1) return JSON.stringify({ notes: [{ reply: 1, text: 'Ren arrives.' }], changes: [Object.assign({}, blank, { op: 'addChar', at: 1, type: 'event', certainty: 'explicit', id: 'ren', name: 'Ren', kind: 'person' })] });
+    if (seen.length === 2) throw new Error('HTTP 400: unknown parameter');
+    return JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'mira', name: 'Mira', at: 2 }] });
+  };
+  try {
+    const chat = newStory();
+    await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'Ren arrives.' }]);
+    assert(chat.state.chars.ren && chat.log[0].text === 'Ren arrives.');
+    await P.readIntoState(chat, [{ id: 'a2', at: 2, text: 'Mira arrives.' }]);
+    assert(chat.state.chars.mira);
+    assert.deepStrictEqual(seen, ['strict', 'strict', 'json']);
+  } finally { stub.callLLM = prev; Object.assign(stub.settings, { provider: undefined, baseUrl: undefined }); }
 });
 
 (async () => {

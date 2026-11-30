@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.1.3
+// @version      4.2.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1529,6 +1529,73 @@
     return L.join('\n');
   }
 
+  // DeepSeek's strict tool format: the API itself only lets through answers that fit it (every
+  // change has a reply number; kinds, fields and statuses are only the allowed words). One flat
+  // change shape with every field (strict mode needs them all); unused fields are "" or [].
+  const STRICT_OPS = ['addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
+  const enumOf = (xs) => ({ type: 'string', enum: [''].concat(xs) });
+  function strictTool() {
+    const str = { type: 'string' };
+    const strs = { type: 'array', items: { type: 'string' } };
+    const change = {
+      type: 'object', additionalProperties: false,
+      properties: {
+        op: { type: 'string', enum: STRICT_OPS }, at: { type: 'integer' },
+        type: { type: 'string', enum: [...INFO_TYPES] }, certainty: { type: 'string', enum: [...CERTAINTY] },
+        id: str, name: str, aliases: strs,
+        kind: enumOf([...CHAR_KINDS, ...THREAD_KINDS, ...KNOW_KINDS, 'thread', 'char']),
+        char: str, people: strs, field: enumOf([...CHAR_FIELDS]), item: str, text: str,
+        from: str, to: str, into: str, part: enumOf([...VIEW_PARTS, 'history', 'stands', ...GROUP_PARTS, 'impact', 'consequence', 'resolution', 'lingering']),
+        group: str, thread: str, status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]),
+        how: str, quote: str, secret: str, belief: str, moment: str, impact: str, consequence: str, key: str,
+      },
+    };
+    change.required = Object.keys(change.properties);
+    return {
+      type: 'function',
+      function: {
+        name: 'record_changes', strict: true,
+        description: 'Record the changes the new replies make to the story state, and one line per reply.',
+        parameters: {
+          type: 'object', additionalProperties: false, required: ['notes', 'changes'],
+          properties: {
+            notes: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['reply', 'text'], properties: { reply: { type: 'integer' }, text: str } } },
+            changes: { type: 'array', items: change },
+          },
+        },
+      },
+    };
+  }
+  const STRICT_NOTE = [
+    '',
+    'You answer through the record_changes tool. Every change has every field; leave the ones a change does not use empty ("" or []).',
+    'In that format: "people" holds the owners of a thread, the members of a group, or who is in a moment; "char" is the one character a change is about',
+    '(for "knows": who knows; for "addSecret": whose secret; for "view": "char" is who feels it and "to" is about whom; for "bond": "char" and "to" are the two;',
+    'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"). For "merge" give "kind" ("thread" or "char"), "from" and "into".',
+  ].join('\n');
+  // The flat strict change → the change the state's checks read (unused fields dropped).
+  function fromStrict(x) {
+    const c = {};
+    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length)) c[k] = v;
+    const people = c.people || [];
+    delete c.people;
+    switch (c.op) {
+      case 'view': c.from = c.char; delete c.char; break;
+      case 'bond': c.a = c.char; c.b = c.to; delete c.char; delete c.to; break;
+      case 'addThread': c.owners = people; break;
+      case 'addGroup': c.members = people; break;
+      case 'moment': c.who = people; break;
+      case 'knows': c.who = c.char; delete c.char; break;
+      case 'addSecret': c.owner = c.char; delete c.char; break;
+      case 'world': case 'worldDrop': if (!c.key && c.name) c.key = c.name; break;
+      default: break;
+    }
+    return c;
+  }
+  // The strict format is used with DeepSeek's own API; if it is refused there, plain JSON instead.
+  let strictBroken = false;
+  const useStrict = () => !strictBroken && settings.provider === 'openai' && /(^|\/\/)api\.deepseek\.com/i.test(settings.baseUrl || '');
+
   // The keeper's answer: the JSON object in it (some models wrap it in text or ``` fences).
   function parseStateAnswer(out) {
     const t = String(out || '');
@@ -1559,9 +1626,22 @@
     const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nNEW REPLIES (' + (first === last ? 'R' + first : 'R' + first + '–R' + last) + '):\n<<<\n' + text + '\n>>>\n\nAnswer with the JSON now.';
     let ans, err;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const out = await callLLM(stateSystem(), attempt ? user + '\n\n(Your last answer could not be read: ' + err + '. Answer with valid JSON only.)' : user, slot, { json: true });
+      const strict = useStrict();
+      const again = attempt ? '\n\n(Your last answer could not be read: ' + err + '.' + (strict ? ')' : ' Answer with valid JSON only.)') : '';
+      let out;
+      try {
+        out = await callLLM(stateSystem() + (strict ? STRICT_NOTE : ''), user + again, slot, strict ? { tool: strictTool() } : { json: true });
+      } catch (e) {
+        // The strict format refused (an old or other API): plain JSON from now on.
+        if (strict && /HTTP (400|404|422)\b/.test(String(e.message || e)) && !e.stopped) { strictBroken = true; attempt--; err = 'strict format not available'; continue; }
+        throw e;
+      }
       checkStop();
-      try { ans = parseStateAnswer(out); break; } catch (e) { err = String(e.message || e).slice(0, 120); }
+      try {
+        ans = parseStateAnswer(out);
+        if (strict) ans.changes = ans.changes.map(fromStrict);
+        break;
+      } catch (e) { err = String(e.message || e).slice(0, 120); }
     }
     if (!ans) throw new Error('the keeper\'s answer could not be read (' + err + ')');
     const byAt = new Map(items.map((it) => [it.at, it]));
@@ -2246,6 +2326,17 @@
         'anthropic-dangerous-direct-browser-access': 'true',
       }, { model, max_tokens: 8192, system, messages: [{ role: 'user', content: user }] });
       return (d.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+    }
+    if (s.provider === 'openai' && opts.tool) {
+      // A strict tool call (DeepSeek's beta address): the answer is the tool's arguments.
+      const base = (s.baseUrl || '').replace(/\/+$/, '').replace(/\/v1$/, '') + '/beta';
+      const d = await postJSON(base + '/chat/completions', {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + s.apiKey,
+      }, { model, max_tokens: 8192, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], tools: [opts.tool], tool_choice: { type: 'function', function: { name: opts.tool.function.name } } });
+      const m = d.choices && d.choices[0] && d.choices[0].message;
+      const call = m && m.tool_calls && m.tool_calls[0];
+      return call && call.function ? call.function.arguments || '' : (m && m.content) || '';
     }
     if (s.provider === 'openai') {
       const base = (s.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');

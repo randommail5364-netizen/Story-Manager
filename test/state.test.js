@@ -1,11 +1,11 @@
 // Story Manager 4, phase 1: the state, its changes, their rules, the history and rewinds.
-// No keeper and no MiniApps: plain checks of story-manager-v4.user.js's state core.
+// No keeper and no MiniApps: plain checks of story-manager.user.js's state core.
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'story-manager-v4.user.js'), 'utf8');
+const src = fs.readFileSync(path.join(__dirname, '..', 'story-manager.user.js'), 'utf8');
 const core = src.slice(src.indexOf('// <state-core>'), src.indexOf('// </state-core>'));
 const lib = new Function(core + '\nreturn { emptyState, applyChanges, replayState, rewindState, undoRun, threadStatus, established, changeProblem };')();
 
@@ -239,7 +239,7 @@ const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---
 const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop } = stub;
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -350,6 +350,14 @@ test2('the pinned message: open threads (dormant ones still there), who knows wh
   assert(/a bitter argument; it left: Mira felt unseen/.test(t) && /Time: a cold evening/.test(t), t);
   const plan = P.buildStatePlan(chat);
   assert(plan.head === t && plan.budget === Infinity);
+});
+
+test2('a story from the old version waits for its rebuild: nothing read, its pinned message not replaced', () => {
+  const old = P.toStateChat({ format: 'facts', log: [{ id: 'x', text: 'old summary' }], chapters: [], pinned: 'keep me', processedIds: ['x'] });
+  assert(old.format === 'state' && old.awaitingRebuild && old.state && Array.isArray(old.stateLog));
+  assert.strictEqual(P.buildStatePlan(old), null);
+  const fresh = P.toStateChat({ format: 'state', state: P.emptyState(), stateLog: [] });
+  assert(!fresh.awaitingRebuild);
 });
 
 (async () => {

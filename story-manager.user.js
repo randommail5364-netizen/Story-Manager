@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      3.56.0
-// @description  Keeps an automatic "story memory" for every MiniApps.ai chat and quietly feeds it back to the AI so it never forgets important facts.
+// @version      4.0.0
+// @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @match        https://miniapps.ai/*
@@ -704,7 +704,7 @@
       id,
       title: '',
       enabled: settings.autoEnable,
-      format: settings.newFormat === 'classic' ? 'classic' : 'facts', // saved older stories say 'classic'
+      format: 'state',
       version: 3,
       memory: '',       // the story now: current scene, open threads, world & timeline
       entries: [],      // [{ name, kind, aliases, text, always, updated }]: characters, places, …
@@ -731,7 +731,7 @@
     const saved = await Store.get('chat:' + id, null);
     if (saved) {
       // Stories saved before the facts format existed stay classic until switched.
-      const chat = chats[id] = Object.assign(newChat(id), { version: 0, format: 'classic' }, saved);
+      const chat = chats[id] = toStateChat(Object.assign(newChat(id), { version: 0, format: 'classic' }, saved));
       // What it holds as stored: only a real change after this counts as newer.
       if (!chat.contentKey) chat.contentKey = contentKey(chat);
       if (chat.version < 3) await migrate(chat);
@@ -939,7 +939,7 @@
           const localAt = chats[cid] ? chats[cid].changedAt || 0 : chatMeta[cid] ? chatMeta[cid].changedAt || 0 : (await getChat(cid, false) || {}).changedAt || 0;
           if (localAt >= (r.changedAt || 0)) continue;
           // Updated in place, so an open panel keeps working on the same chat.
-          const fresh = Object.assign(newChat(cid), { format: 'classic' }, r, { id: cid, syncedAt: r.changedAt || 0 });
+          const fresh = toStateChat(Object.assign(newChat(cid), { format: 'classic' }, r, { id: cid, syncedAt: r.changedAt || 0 }));
           if (chats[cid]) { for (const k of Object.keys(chats[cid])) delete chats[cid][k]; Object.assign(chats[cid], fresh); } else chats[cid] = fresh;
           if (!chatIndex.includes(cid)) { chatIndex.push(cid); await Store.set('chatIndex', chatIndex); }
           await saveChat(chats[cid], true);
@@ -989,6 +989,676 @@
     return sync.running;
   }
   setInterval(() => { if (!anyBusy()) runSync().catch(() => {}); }, 120000);
+
+  // <state-core>
+  // ---------------------------------------------------------------------------
+  // The story state
+  // ---------------------------------------------------------------------------
+  // The state is the result of replaying its changes in order (the history, chat.stateLog):
+  // nothing is stored that the history cannot rebuild, so a rewind to any reply needs no
+  // keeper request.
+
+  // Lasting things about a character. "Trait" fields need evidence from two different replies
+  // before they count (one odd reaction is a moment, not a personality); the others are facts.
+  const LASTING_FIELDS = ['basics', 'appearance', 'personality', 'values', 'motivations', 'fears', 'conflicts', 'style', 'patterns', 'skills', 'likes', 'dislikes', 'boundaries', 'backstory'];
+  const TRAIT_FIELDS = new Set(['personality', 'values', 'motivations', 'fears', 'conflicts', 'style', 'patterns']);
+  // How they are now (each holds one current value, replaced when it changes).
+  const NOW_FIELDS = ['where', 'doing', 'feeling', 'wants'];
+  // Fields with one value (set replaces it); the rest are lists of items (note adds, drop retires).
+  const SINGLE_FIELDS = new Set(['basics', 'appearance', 'backstory'].concat(NOW_FIELDS));
+  const CHAR_FIELDS = new Set(LASTING_FIELDS.concat(NOW_FIELDS, ['development']));
+  const CHAR_KINDS = new Set(['person', 'place', 'group', 'item', 'creature', 'other']);
+  // One character's own view of another.
+  const VIEW_PARTS = new Set(['feelings', 'trust', 'thinks', 'intends']);
+  const GROUP_PARTS = new Set(['dynamic', 'roles', 'agreements', 'tensions', 'plans']);
+  const THREAD_KINDS = new Set(['goal', 'promise', 'appointment', 'mystery']);
+  const THREAD_LEVELS = new Set(['major', 'minor', 'routine']);
+  const THREAD_STATUS = new Set(['active', 'waiting', 'done', 'failed', 'cancelled']); // ("dormant" is not set: see threadStatus)
+  const CLOSED_STATUS = new Set(['done', 'failed', 'cancelled']);
+  const INFO_TYPES = new Set(['event', 'intention', 'belief', 'suspicion', 'hypothetical']);
+  const CERTAINTY = new Set(['explicit', 'inferred', 'uncertain']);
+  const KNOW_KINDS = new Set(['knows', 'suspects', 'believes']);
+  const EDIT_MODES = new Set(['correction', 'locked']);
+  // A thread untouched this many replies is shown as dormant (never closed for it).
+  const DORMANT_AFTER = 50;
+
+  function emptyState() {
+    return { v: 1, chars: {}, groups: {}, threads: {}, secrets: {}, bonds: {}, world: {}, moments: [], rules: [], seen: {} };
+  }
+  const normText = (t) => String(t == null ? '' : t).toLowerCase().replace(/[’‘`]/g, "'").replace(/[“”]/g, '"').replace(/[^\p{L}\p{N}'" ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const slug = (t) => normText(t).replace(/['"]/g, '').split(' ').filter(Boolean).slice(0, 5).join('-').slice(0, 40) || 'item';
+  function newId(taken, base) {
+    let id = slug(base), i = 2;
+    while (taken[id]) id = slug(base) + '-' + i++;
+    return id;
+  }
+  const bondKey = (a, b) => [a, b].sort().join('|');
+  // A trait counts once two different replies showed it, or the user set it.
+  const established = (item) => item.by === 'user' || new Set(item.from).size >= 2;
+
+  // How a thread stands now: a long-untouched open one is dormant (still listed, never closed for it).
+  function threadStatus(t, now) {
+    if (CLOSED_STATUS.has(t.status) || t.status === 'waiting') return t.status;
+    const last = Math.max(t.openedAt || 0, ...(t.steps || []).map((s) => s.at || 0));
+    return now - last >= DORMANT_AFTER && t.level !== 'major' ? 'dormant' : t.status;
+  }
+
+  // Why a change is refused ('' = fine). ctx: { maxAt, replyText(at) }.
+  function changeProblem(s, c, ctx) {
+    const by = c.by === 'user' ? 'user' : 'keeper';
+    const type = c.type || 'event';
+    const cert = c.certainty || 'explicit';
+    if (!c || typeof c.op !== 'string') return 'not a change';
+    if (!Number.isInteger(c.at) || c.at < 0 || (ctx.maxAt != null && c.at > ctx.maxAt)) return 'no valid reply given';
+    if (!INFO_TYPES.has(type)) return 'unknown information type "' + type + '"';
+    if (!CERTAINTY.has(cert)) return 'unknown certainty "' + cert + '"';
+    if (by === 'user' && c.mode && !EDIT_MODES.has(c.mode)) return 'unknown edit mode';
+    if (type === 'hypothetical') return 'only talked about as a possibility';
+    const event = type === 'event' && cert !== 'uncertain';
+    const quoteOk = () => by === 'user' || (c.quote && ctx.replyText && normText(ctx.replyText(c.at)).includes(normText(c.quote)) && normText(c.quote).length >= 8);
+    const ch = (id) => s.chars[id];
+    // The keeper may not touch what the user locked; a user correction may only change with something newer.
+    const guarded = (item) => {
+      if (!item || by === 'user' || item.by !== 'user') return '';
+      if (item.mode === 'locked') return 'locked by you';
+      return c.at > (item.at || 0) ? '' : 'you corrected this; only something newer in the story can change it';
+    };
+    switch (c.op) {
+      case 'addChar':
+        if (!c.name || !String(c.name).trim()) return 'no name';
+        if (c.kind && !CHAR_KINDS.has(c.kind)) return 'unknown kind "' + c.kind + '"';
+        if (Object.values(s.chars).some((x) => [x.name].concat(x.aliases).some((n) => normText(n) === normText(c.name)))) return 'already exists';
+        return type === 'event' || type === 'belief' ? '' : 'not a real character';
+      case 'alias': case 'rename':
+        if (!ch(c.char)) return 'no such character';
+        return c.name && String(c.name).trim() ? guarded(ch(c.char).nameBy) : 'no name';
+      case 'set': case 'note': case 'drop': {
+        const x = ch(c.char);
+        if (!x) return 'no such character';
+        if (!CHAR_FIELDS.has(c.field)) return 'unknown field "' + c.field + '"';
+        if (c.op === 'set' && !SINGLE_FIELDS.has(c.field)) return '"' + c.field + '" is a list: use note';
+        if (c.op !== 'set' && SINGLE_FIELDS.has(c.field)) return '"' + c.field + '" has one value: use set';
+        if (c.op !== 'drop' && !c.item && !String(c.text || '').trim()) return 'no text';
+        if (NOW_FIELDS.includes(c.field)) { if (c.field !== 'wants' && type === 'intention') return 'a plan, not how things are'; }
+        else if (!event && by !== 'user') return 'lasting things need something that happened';
+        const items = x.fields[c.field] || [];
+        if (c.op === 'drop') { const it = items.find((i) => i.id === c.item && !i.retired); return it ? guarded(it) : 'no such item'; }
+        if (c.op === 'note' && c.item) { const it = items.find((i) => i.id === c.item && !i.retired); if (!it) return 'no such item'; }
+        if (c.op === 'set') { const cur = items.find((i) => !i.retired); if (cur) return guarded(cur); }
+        return '';
+      }
+      case 'view':
+        if (!ch(c.from) || !ch(c.to) || c.from === c.to) return 'no such pair of characters';
+        if (!VIEW_PARTS.has(c.part)) return 'unknown part "' + c.part + '"';
+        if (type === 'intention' && c.part !== 'intends') return 'a plan, not a feeling';
+        return String(c.text || '').trim() ? guarded(((s.chars[c.from].views[c.to] || {})[c.part])) : 'no text';
+      case 'bond':
+        if (!ch(c.a) || !ch(c.b) || c.a === c.b) return 'no such pair of characters';
+        if (c.part !== 'history' && c.part !== 'stands') return 'unknown part "' + c.part + '"';
+        if (!event && by !== 'user') return 'shared history needs something that happened';
+        return String(c.text || '').trim() ? guarded(c.part === 'stands' ? (s.bonds[bondKey(c.a, c.b)] || {}).stands : null) : 'no text';
+      case 'addGroup':
+        if (!String(c.name || '').trim()) return 'no name';
+        return (c.members || []).every((m) => ch(m)) ? '' : 'a member is not a known character';
+      case 'group':
+        if (!s.groups[c.group]) return 'no such group';
+        if (!GROUP_PARTS.has(c.part)) return 'unknown part "' + c.part + '"';
+        return String(c.text || '').trim() ? '' : 'no text';
+      case 'join': case 'leave':
+        if (!s.groups[c.group]) return 'no such group';
+        if (!ch(c.char)) return 'no such character';
+        return event || by === 'user' ? '' : 'needs something that happened';
+      case 'addThread':
+        if (!THREAD_KINDS.has(c.kind || 'goal')) return 'unknown kind "' + c.kind + '"';
+        if (c.level && !THREAD_LEVELS.has(c.level)) return 'unknown level "' + c.level + '"';
+        if (!(c.owners || []).length || !c.owners.every((o) => ch(o))) return 'its owner is not a known character';
+        if (!String(c.text || '').trim()) return 'no text';
+        if (type === 'hypothetical' || (cert === 'uncertain' && by !== 'user')) return 'not a real plan';
+        return '';
+      case 'step': {
+        const t = s.threads[c.thread];
+        if (!t) return 'no such thread';
+        if (CLOSED_STATUS.has(t.status)) return 'the thread is already closed';
+        if (!event && by !== 'user') return 'a step needs something that happened';
+        if (c.at < (t.openedAt || 0)) return 'before the thread existed';
+        return String(c.text || '').trim() ? '' : 'no text';
+      }
+      case 'status': {
+        const t = s.threads[c.thread];
+        if (!t) return 'no such thread';
+        if (!THREAD_STATUS.has(c.status)) return 'unknown status "' + c.status + '"';
+        if (t.by === 'user' && t.mode === 'locked' && by !== 'user') return 'locked by you';
+        if (CLOSED_STATUS.has(c.status)) {
+          if (!event && by !== 'user') return 'only something that happened closes a thread (this was ' + type + (cert === 'uncertain' ? ', uncertain' : '') + ')';
+          if (c.at <= (t.openedAt || 0) && by !== 'user') return 'the evidence is not after the thread was opened';
+          if (!quoteOk()) return c.quote ? 'the quote is not in that reply' : 'no quote from the reply';
+        }
+        return '';
+      }
+      case 'addSecret':
+        if (!ch(c.owner)) return 'its owner is not a known character';
+        return String(c.text || '').trim() ? '' : 'no text';
+      case 'knows': {
+        const sec = s.secrets[c.secret];
+        if (!sec) return 'no such secret';
+        if (!ch(c.who)) return 'no such character';
+        const kind = c.kind || 'knows';
+        if (!KNOW_KINDS.has(kind)) return 'unknown kind "' + kind + '"';
+        if (kind === 'knows') {
+          if (!event && by !== 'user') return 'knowing needs something that happened';
+          if (!quoteOk()) return c.quote ? 'the quote is not in that reply' : 'no quote from the reply';
+          if ((sec.knows[c.who] || {}).kind === 'knows') return 'already knows';
+        }
+        return '';
+      }
+      case 'moment':
+        if (!(c.who || []).length || !c.who.every((w) => ch(w))) return 'someone in it is not a known character';
+        if (!event && by !== 'user') return 'a moment needs something that happened';
+        if (c.level && !THREAD_LEVELS.has(c.level)) return 'unknown level "' + c.level + '"';
+        return String(c.text || '').trim() ? '' : 'no text';
+      case 'momentAfter':
+        if (!s.moments.some((m) => m.id === c.moment)) return 'no such moment';
+        return ['impact', 'consequence', 'resolution', 'lingering'].includes(c.part) && String(c.text || '').trim() ? '' : 'unknown part or no text';
+      case 'world':
+        if (!String(c.key || '').trim() || !String(c.text || '').trim()) return 'no key or text';
+        return guarded(s.world[slug(c.key)]);
+      case 'worldDrop':
+        return s.world[slug(c.key)] ? guarded(s.world[slug(c.key)]) : 'no such world fact';
+      case 'merge':
+        if (c.kind === 'thread') {
+          const a = s.threads[c.from], b = s.threads[c.into];
+          if (!a || !b || a === b) return 'no such pair of threads';
+          if (a.owners.slice().sort().join() !== b.owners.slice().sort().join()) return 'two people\'s separate threads are never merged';
+          return '';
+        }
+        if (c.kind === 'char') {
+          const a = ch(c.from), b = ch(c.into);
+          if (!a || !b || a === b) return 'no such pair of characters';
+          return a.kind === b.kind ? '' : 'not the same kind of thing';
+        }
+        return 'unknown kind "' + c.kind + '"';
+      case 'rule':
+        if (by !== 'user') return 'only you set rules';
+        return String(c.text || '').trim() ? '' : 'no text';
+      default:
+        return 'unknown change "' + c.op + '"';
+    }
+  }
+
+  // Applies one change that passed its checks (also used when replaying the history).
+  function applyChange(s, c) {
+    const by = c.by === 'user' ? 'user' : 'keeper';
+    const mark = (o) => Object.assign(o, { by, at: c.at }, by === 'user' ? { mode: c.mode || 'correction' } : {});
+    switch (c.op) {
+      case 'addChar': {
+        const id = c.id && !s.chars[c.id] ? c.id : newId(s.chars, c.name);
+        s.chars[id] = { id, name: String(c.name).trim(), aliases: (c.aliases || []).map(String), kind: c.kind || 'person', at: c.at, fields: {}, views: {} };
+        return id;
+      }
+      case 'alias': { const x = s.chars[c.char]; if (!x.aliases.some((a) => normText(a) === normText(c.name))) x.aliases.push(String(c.name)); return c.char; }
+      case 'rename': { const x = s.chars[c.char]; if (!x.aliases.includes(x.name)) x.aliases.push(x.name); x.name = String(c.name); x.nameBy = mark({}); return c.char; }
+      case 'set': {
+        const x = s.chars[c.char];
+        const items = x.fields[c.field] || (x.fields[c.field] = []);
+        for (const i of items) if (!i.retired) i.retired = c.at;
+        const id = newId(Object.fromEntries(items.map((i) => [i.id, 1])), c.text);
+        items.push(mark({ id, text: String(c.text), from: [c.at], type: c.type || 'event' }));
+        return id;
+      }
+      case 'note': {
+        const x = s.chars[c.char];
+        const items = x.fields[c.field] || (x.fields[c.field] = []);
+        const same = c.item ? items.find((i) => i.id === c.item) : items.find((i) => !i.retired && normText(i.text) === normText(c.text));
+        if (same) { if (!same.from.includes(c.at)) same.from.push(c.at); if (by === 'user') mark(same); if (c.text && by === 'user') same.text = String(c.text); return same.id; }
+        const id = newId(Object.fromEntries(items.map((i) => [i.id, 1])), c.text);
+        items.push(mark({ id, text: String(c.text), from: [c.at] }));
+        return id;
+      }
+      case 'drop': { const it = s.chars[c.char].fields[c.field].find((i) => i.id === c.item); it.retired = c.at; return c.item; }
+      case 'view': {
+        const v = s.chars[c.from].views[c.to] || (s.chars[c.from].views[c.to] = {});
+        v[c.part] = mark({ text: String(c.text), type: c.type || 'event' });
+        return c.from + '>' + c.to;
+      }
+      case 'bond': {
+        const k = bondKey(c.a, c.b);
+        const b = s.bonds[k] || (s.bonds[k] = { history: [], stands: null });
+        if (c.part === 'history') b.history.push(mark({ text: String(c.text) }));
+        else b.stands = mark({ text: String(c.text) });
+        return k;
+      }
+      case 'addGroup': {
+        const id = c.id && !s.groups[c.id] ? c.id : newId(s.groups, c.name);
+        s.groups[id] = { id, name: String(c.name), members: (c.members || []).slice(), at: c.at, parts: {} };
+        return id;
+      }
+      case 'group': { const g = s.groups[c.group]; (g.parts[c.part] || (g.parts[c.part] = [])).push(mark({ text: String(c.text) })); return c.group; }
+      case 'join': { const g = s.groups[c.group]; if (!g.members.includes(c.char)) g.members.push(c.char); return c.group; }
+      case 'leave': { const g = s.groups[c.group]; g.members = g.members.filter((m) => m !== c.char); return c.group; }
+      case 'addThread': {
+        const id = c.id && !s.threads[c.id] ? c.id : newId(s.threads, c.text);
+        s.threads[id] = mark({ id, kind: c.kind || 'goal', level: c.level || 'minor', owners: c.owners.slice(), text: String(c.text), status: 'active', openedAt: c.at, steps: [], type: c.type || 'event' });
+        return id;
+      }
+      case 'step': { const t = s.threads[c.thread]; t.steps.push({ at: c.at, text: String(c.text) }); if (t.status === 'waiting') t.status = 'active'; return c.thread; }
+      case 'status': {
+        const t = s.threads[c.thread];
+        t.status = c.status;
+        if (CLOSED_STATUS.has(c.status)) { t.closedAt = c.at; t.how = String(c.how || ''); } else { delete t.closedAt; delete t.how; }
+        if (by === 'user') mark(t);
+        return c.thread;
+      }
+      case 'addSecret': {
+        const id = c.id && !s.secrets[c.id] ? c.id : newId(s.secrets, c.text);
+        s.secrets[id] = { id, owner: c.owner, text: String(c.text), at: c.at, knows: { [c.owner]: { kind: 'knows', at: c.at, how: 'theirs' } } };
+        return id;
+      }
+      case 'knows': {
+        const kind = c.kind || 'knows';
+        const sec = s.secrets[c.secret];
+        // Knowing is not undone by a later suspicion or false belief.
+        if ((sec.knows[c.who] || {}).kind === 'knows' && kind !== 'knows') return c.secret;
+        sec.knows[c.who] = { kind, at: c.at, how: String(c.how || ''), belief: kind === 'believes' ? String(c.belief || '') : undefined };
+        return c.secret;
+      }
+      case 'moment': {
+        const id = c.id && !s.moments.some((m) => m.id === c.id) ? c.id : newId(Object.fromEntries(s.moments.map((m) => [m.id, 1])), c.text);
+        s.moments.push({ id, at: c.at, who: c.who.slice(), text: String(c.text), level: c.level || 'minor', impact: c.impact || '', consequence: c.consequence || '' });
+        return id;
+      }
+      case 'momentAfter': { const m = s.moments.find((x) => x.id === c.moment); m[c.part] = String(c.text); return c.moment; }
+      case 'world': { const k = slug(c.key); s.world[k] = mark({ key: String(c.key), text: String(c.text) }); return k; }
+      case 'worldDrop': { delete s.world[slug(c.key)]; return slug(c.key); }
+      case 'merge': {
+        if (c.kind === 'thread') {
+          const a = s.threads[c.from], b = s.threads[c.into];
+          b.steps = b.steps.concat(a.steps).sort((x, y) => x.at - y.at);
+          b.openedAt = Math.min(a.openedAt, b.openedAt);
+          (b.mergedFrom || (b.mergedFrom = [])).push(c.from);
+          delete s.threads[c.from];
+          return c.into;
+        }
+        const a = s.chars[c.from], b = s.chars[c.into];
+        for (const n of [a.name].concat(a.aliases)) if (!b.aliases.some((x) => normText(x) === normText(n)) && normText(n) !== normText(b.name)) b.aliases.push(n);
+        for (const [f, items] of Object.entries(a.fields)) b.fields[f] = (b.fields[f] || []).concat(items);
+        for (const [o, v] of Object.entries(a.views)) if (!b.views[o]) b.views[o] = v;
+        delete s.chars[c.from];
+        // Everything that pointed at the old one now points at the new one.
+        const swap = (id) => (id === c.from ? c.into : id);
+        for (const x of Object.values(s.chars)) if (x.views[c.from]) { if (!x.views[c.into]) x.views[c.into] = x.views[c.from]; delete x.views[c.from]; }
+        for (const t of Object.values(s.threads)) t.owners = [...new Set(t.owners.map(swap))];
+        for (const g of Object.values(s.groups)) g.members = [...new Set(g.members.map(swap))];
+        for (const m of s.moments) m.who = [...new Set(m.who.map(swap))];
+        for (const sec of Object.values(s.secrets)) { sec.owner = swap(sec.owner); if (sec.knows[c.from]) { if (!sec.knows[c.into]) sec.knows[c.into] = sec.knows[c.from]; delete sec.knows[c.from]; } }
+        for (const k of Object.keys(s.bonds)) { const [p, q] = k.split('|'); if (p === c.from || q === c.from) { const nk = bondKey(swap(p), swap(q)); if (!s.bonds[nk]) s.bonds[nk] = s.bonds[k]; delete s.bonds[k]; } }
+        return c.into;
+      }
+      case 'rule': s.rules.push({ text: String(c.text), at: c.at }); return s.rules.length - 1;
+      default: throw new Error('unknown change ' + c.op);
+    }
+  }
+
+  // Applies one request's changes: each is checked against the state as it is at that point
+  // (so a thread added earlier in the same answer can be closed later in it). Repeats of a
+  // change already applied are skipped. All accepted changes go in together or none do.
+  // ctx: { maxAt, replyText(at), run }. Returns { state, accepted, rejected, repeated, log }.
+  const changeKey = (c) => JSON.stringify(Object.keys(c).filter((k) => k !== 'run' && k !== 'quote' && k !== 'how' && k !== 'key').sort().map((k) => [k, c[k]]));
+  function applyChanges(state, changes, ctx = {}) {
+    const s = JSON.parse(JSON.stringify(state || emptyState()));
+    const accepted = [], rejected = [], repeated = [], log = [];
+    try {
+      for (const raw of changes || []) {
+        const c = Object.assign({}, raw);
+        const key = changeKey(c);
+        if (s.seen[key]) { repeated.push(c); continue; }
+        const why = changeProblem(s, c, ctx);
+        if (why) { rejected.push([raw, why]); continue; }
+        const id = applyChange(s, c);
+        // Recorded with the IDs it made, so a replay builds exactly the same state.
+        if (/^add/.test(c.op) || c.op === 'moment') c.id = id;
+        s.seen[key] = 1;
+        accepted.push(c);
+        log.push(Object.assign({ run: ctx.run || '' }, c, { key }));
+      }
+    } catch (e) {
+      return { state, accepted: [], rejected: (changes || []).map((c) => [c, 'could not be applied: ' + (e.message || e)]), repeated: [], log: [], failed: true };
+    }
+    return { state: s, accepted, rejected, repeated, log };
+  }
+
+  // The state as it was before reply `before` (all of it when not given), from the history alone.
+  function replayState(log, before) {
+    const s = emptyState();
+    for (const c of log || []) {
+      if (before != null && c.at >= before) continue;
+      applyChange(s, c);
+      s.seen[c.key || changeKey(c)] = 1;
+    }
+    return s;
+  }
+  // A rewind: the story goes on from before reply `n` (it was edited or redone, and what came
+  // after it is gone). The changes from reply n on are dropped and the state rebuilt locally.
+  function rewindState(chat, n) {
+    chat.stateLog = (chat.stateLog || []).filter((c) => c.at < n);
+    chat.state = replayState(chat.stateLog);
+    return chat.state;
+  }
+  // Undo one keeper request (its run).
+  function undoRun(chat, run) {
+    chat.stateLog = (chat.stateLog || []).filter((c) => c.run !== run);
+    chat.state = replayState(chat.stateLog);
+    return chat.state;
+  }
+  // </state-core>
+
+  // ---------------------------------------------------------------------------
+  // Reading the story into the state (the keeper answers with changes)
+  // ---------------------------------------------------------------------------
+  // How much story one request reads (a rebuild reads many replies per request; the keeper
+  // must also be able to write all their changes back, so a request holds at most STATE_REPLIES).
+  const STATE_CHUNK_CHARS = 60000;
+  const STATE_REPLIES = 20;
+  const stateMode = (chat) => !!chat && chat.format === 'state';
+  // A story saved by the old version (Classic or Facts): it becomes a State story that waits for
+  // "Rebuild from whole chat"; until then nothing is read into it and its pinned message stays.
+  function toStateChat(chat) {
+    if (chat.format !== 'state') { chat.format = 'state'; chat.awaitingRebuild = true; }
+    if (!chat.state) chat.state = emptyState();
+    if (!chat.stateLog) chat.stateLog = [];
+    return chat;
+  }
+
+  function stateSystem() {
+    return [
+      'You keep the STATE of a long interactive story: its characters, relationships, groups, threads (goals, promises, appointments, mysteries), secrets, world and important moments.',
+      'You get the state as it is now and the new story replies, numbered [R12] etc. Answer with the CHANGES the new replies make to the state, and a short summary of each reply.',
+      '',
+      'Answer with JSON only, exactly this shape:',
+      '{"summaries":[{"reply":12,"text":"3 to 6 sentences: what happened, who did what, what was decided, how people felt."}],',
+      ' "changes":[ ...change objects... ]}',
+      '',
+      'Every change has "op", "at" (the reply number it comes from), "type" and "certainty":',
+      '- type: "event" (it happened / was said or done in the story), "intention" (someone plans or wants it), "belief" (someone thinks it is so), "suspicion" (someone suspects it), "hypothetical" (only talked about as a possibility: do not record these).',
+      '- certainty: "explicit" (the text says it), "inferred" (clearly implied), "uncertain" (a guess: avoid).',
+      '',
+      'The changes (use the IDs from the state; for something new give your own short lowercase id, e.g. "mira" or "lantern-trip", and use it in later changes):',
+      '- {"op":"addChar","id":"mira","name":"Mira","aliases":["Mimi"],"kind":"person|place|group|item|creature|other"}  only for someone or something that matters again later.',
+      '- {"op":"set","char":"mira","field":"basics|appearance|backstory|where|doing|feeling|wants","text":"..."}  replaces the value. "where/doing/feeling/wants" are how they are NOW (feeling with its cause).',
+      '- {"op":"note","char":"mira","field":"personality|values|motivations|fears|conflicts|style|patterns|skills|likes|dislikes|boundaries|development","text":"..."}  adds to a list. If the state already has it, repeat it by its item id instead: {"op":"note","char":"mira","field":"personality","item":"short-tempered"} — a trait only counts once two different replies show it.',
+      '- {"op":"drop","char":"mira","field":"likes","item":"<item id>"}  something that is no longer true.',
+      '- {"op":"view","from":"mira","to":"ren","part":"feelings|trust|thinks|intends","text":"..."}  how ONE character sees another (each side separately; they can differ).',
+      '- {"op":"bond","a":"mira","b":"ren","part":"history|stands","text":"..."}  history: a key moment between them; stands: where things stand between them now.',
+      '- {"op":"addGroup","id":"band","name":"The Band","members":["mira","ren"]}, {"op":"group","group":"band","part":"dynamic|roles|agreements|tensions|plans","text":"..."}, {"op":"join"|"leave","group":"band","char":"ren"}',
+      '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","text":"what they want or promised, with any day/time"}',
+      '- {"op":"step","thread":"lantern-trip","text":"progress made"}',
+      '- {"op":"status","thread":"lantern-trip","status":"active|waiting|done|failed|cancelled","how":"...","quote":"exact words from that reply"}  done/failed/cancelled ONLY when it really happened (type "event"), with a quote copied exactly from the reply.',
+      '- {"op":"addSecret","id":"the-letter","owner":"mira","text":"..."}, {"op":"knows","secret":"the-letter","who":"ren","kind":"knows|suspects|believes","how":"...","quote":"exact words","belief":"what they wrongly believe (for believes)"}  "knows" needs a quote.',
+      '- {"op":"moment","id":"the-fight","who":["mira","ren"],"level":"major|minor|routine","text":"what happened","impact":"how it hit them","consequence":"what it changed"}  important events only.',
+      '- {"op":"momentAfter","moment":"the-fight","part":"resolution|lingering","text":"..."}  how an earlier important moment was resolved, or the feelings it still leaves.',
+      '- {"op":"world","key":"the city","text":"..."}, {"op":"worldDrop","key":"..."}  setting, rules, places, the current date and time (key "time").',
+      '- {"op":"merge","kind":"thread|char","from":"<id>","into":"<id>"}  two entries that are the same thing (threads only of the same people).',
+      '',
+      'Rules:',
+      '- Only what the new replies show. Never invent. Leave anything unknown out (no empty or guessed fields).',
+      '- Nothing closes because it was not mentioned. A suggestion ("maybe we should…") or plan is not an event.',
+      '- One odd reaction is a moment, not a personality trait.',
+      '- Use the existing IDs; never add something the state already has (update it instead).',
+      '- The user\'s own character is a character like the others.',
+      '- No text outside the JSON.',
+    ].join('\n');
+  }
+
+  // The state as the keeper reads it: IDs and what is true now (not the history).
+  function stateView(chat) {
+    const s = chat.state || emptyState();
+    const now = chat.log.length;
+    const L = [];
+    const live = (items) => (items || []).filter((i) => !i.retired);
+    L.push('CHARACTERS');
+    for (const c of Object.values(s.chars)) {
+      L.push('- [' + c.id + '] ' + c.name + (c.aliases.length ? ' (also ' + c.aliases.join(', ') + ')' : '') + (c.kind !== 'person' ? ' — ' + c.kind : ''));
+      for (const [f, items] of Object.entries(c.fields)) {
+        const v = live(items);
+        if (!v.length) continue;
+        L.push('  ' + f + ': ' + v.map((i) => (SINGLE_FIELDS.has(f) ? '' : '[' + i.id + '] ') + i.text + (TRAIT_FIELDS.has(f) && !established(i) ? ' (seen once)' : '') + (i.by === 'user' ? ' (set by the user)' : '')).join('; '));
+      }
+      for (const [o, v] of Object.entries(c.views)) L.push('  → ' + o + ': ' + Object.entries(v).map(([p, x]) => p + ': ' + x.text).join('; '));
+    }
+    const bonds = Object.entries(s.bonds).filter(([, b]) => b.stands);
+    if (bonds.length) { L.push('', 'WHERE THINGS STAND BETWEEN THEM'); for (const [k, b] of bonds) L.push('- ' + k.replace('|', ' & ') + ': ' + b.stands.text); }
+    if (Object.keys(s.groups).length) { L.push('', 'GROUPS'); for (const g of Object.values(s.groups)) L.push('- [' + g.id + '] ' + g.name + ': ' + g.members.join(', ') + Object.entries(g.parts).map(([p, xs]) => '; ' + p + ': ' + xs.slice(-2).map((x) => x.text).join(' / ')).join('')); }
+    const threads = Object.values(s.threads);
+    L.push('', 'OPEN THREADS');
+    for (const t of threads.filter((x) => !CLOSED_STATUS.has(x.status))) L.push('- [' + t.id + '] ' + t.owners.join(', ') + ' · ' + t.kind + ', ' + t.level + ', ' + threadStatus(t, now) + ' · ' + t.text + (t.steps.length ? ' (latest: ' + t.steps[t.steps.length - 1].text + ')' : ''));
+    const closed = threads.filter((x) => CLOSED_STATUS.has(x.status)).sort((a, b) => b.closedAt - a.closedAt).slice(0, 40);
+    if (closed.length) { L.push('', 'RECENTLY CLOSED THREADS (do not add again)'); for (const t of closed) L.push('- [' + t.id + '] ' + t.status + ': ' + t.text); }
+    if (Object.keys(s.secrets).length) {
+      L.push('', 'SECRETS');
+      for (const x of Object.values(s.secrets)) L.push('- [' + x.id + '] ' + x.owner + ': ' + x.text + ' · ' + Object.entries(x.knows).map(([w, k]) => w + (k.kind !== 'knows' ? ' (' + k.kind + ')' : '')).join(', '));
+    }
+    if (Object.keys(s.world).length) { L.push('', 'WORLD'); for (const w of Object.values(s.world)) L.push('- ' + w.key + ': ' + w.text); }
+    const moments = s.moments.filter((m) => m.level === 'major').slice(-15).concat(s.moments.filter((m) => m.level !== 'major').slice(-10));
+    if (moments.length) { L.push('', 'RECENT IMPORTANT MOMENTS'); for (const m of moments) L.push('- [' + m.id + '] (reply ' + m.at + ') ' + m.who.join(', ') + ': ' + m.text + (m.resolution ? ' — resolved: ' + m.resolution : '')); }
+    if (s.rules.length) { L.push('', 'RULES FROM THE USER'); for (const r of s.rules) L.push('- ' + r.text); }
+    return L.join('\n');
+  }
+
+  // The keeper's answer: the JSON object in it (some models wrap it in text or ``` fences).
+  function parseStateAnswer(out) {
+    const t = String(out || '');
+    const a = t.indexOf('{'), b = t.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('the keeper gave no JSON');
+    const j = JSON.parse(t.slice(a, b + 1));
+    return { summaries: Array.isArray(j.summaries) ? j.summaries : [], changes: Array.isArray(j.changes) ? j.changes : [] };
+  }
+
+  // Groups the replies to read into requests: in order, within STATE_CHUNK_CHARS and STATE_REPLIES.
+  function stateChunks(items) {
+    const out = [];
+    let cur = [], size = 0;
+    for (const it of items) {
+      const len = it.text.length + (it.prompt || '').length;
+      if (cur.length && (cur.length >= STATE_REPLIES || size + len > STATE_CHUNK_CHARS)) { out.push(cur); cur = []; size = 0; }
+      cur.push(it); size += len;
+    }
+    if (cur.length) out.push(cur);
+    return out;
+  }
+
+  // One request: the state and some replies in; summaries and changes out, checked and applied.
+  async function readIntoState(chat, items, slot = 0) {
+    const first = items[0].at, last = items[items.length - 1].at;
+    const text = items.map((it) => (it.prompt ? '[R' + it.at + ' — the user wrote before it]\n' + it.prompt + '\n\n' : '') + '[R' + it.at + ']\n' + it.text).join('\n\n');
+    const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nNEW REPLIES (' + (first === last ? 'R' + first : 'R' + first + '–R' + last) + '):\n<<<\n' + text + '\n>>>\n\nAnswer with the JSON now.';
+    let ans, err;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const out = await callLLM(stateSystem(), attempt ? user + '\n\n(Your last answer could not be read: ' + err + '. Answer with valid JSON only.)' : user, slot, { json: true });
+      checkStop();
+      try { ans = parseStateAnswer(out); break; } catch (e) { err = String(e.message || e).slice(0, 120); }
+    }
+    if (!ans) throw new Error('the keeper\'s answer could not be read (' + err + ')');
+    const byAt = new Map(items.map((it) => [it.at, it]));
+    const run = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    const changes = ans.changes.map((c) => Object.assign({}, c, { at: Number(c.at), by: 'keeper' }));
+    const r = applyChanges(chat.state, changes, { maxAt: last, run, replyText: (at) => { const it = byAt.get(at); return it ? (it.prompt || '') + '\n' + it.text : ''; } });
+    if (r.failed) throw new Error(r.rejected[0] ? r.rejected[0][1] : 'the changes could not be applied');
+    // Changes about replies before this request (the keeper misnumbered) are refused.
+    chat.state = r.state;
+    chat.stateLog = (chat.stateLog || []).concat(r.log);
+    for (const it of items) {
+      const sum = ans.summaries.find((x) => Number(x.reply) === it.at);
+      chat.log.push({ id: it.id, at: it.at, text: String((sum && sum.text) || '').trim() || '(no summary)', folded: true, run });
+    }
+    chat.stateReport = { at: Date.now(), replies: first === last ? 'reply ' + first : 'replies ' + first + '–' + last, applied: r.accepted.length, repeated: r.repeated.length,
+      rejected: r.rejected.slice(0, 40).map(([c, why]) => [JSON.stringify(c).slice(0, 300), why]) };
+    return r;
+  }
+
+  // The replies of a chat with their numbers (the bot's greeting is not one) and the user message before each.
+  function storyReplies(chat, msgs) {
+    const out = [];
+    let prompt = '';
+    for (const m of msgs) {
+      if (m.role === 'user') { prompt = String(m.text || '').replace(MEM_BLOCK_RE, '').trim(); continue; }
+      if (m.role !== 'assistant' || m.id === chat.greetingId) continue;
+      out.push({ id: m.id, text: String(m.text || ''), prompt });
+      prompt = '';
+    }
+    return out;
+  }
+
+  // Reads what is new (or, for a rebuild, the whole chat from the start) into the state.
+  async function updateState(id, msgs, { force = false, noHold = false } = {}) {
+    const chat = await getChat(id, true);
+    if (busy[id] || compare.running || (!chat.enabled && !force)) return 'skipped';
+    if (chat.awaitingRebuild && !force) return 'skipped';
+    if (force) delete chat.awaitingRebuild;
+    if (!chat.processedIds.length && !chat.log.length && msgs.length) chat.greetingId = greetingOf(msgs);
+    let replies = storyReplies(chat, msgs);
+    const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
+    if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
+    if (force) {
+      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = [];
+    }
+    const done = new Set(chat.log.map((e) => e.id));
+    const todo = replies.filter((r) => !done.has(r.id));
+    if (!todo.length && !(stages(chat).unchaptered >= chapterSize())) return 'skipped';
+    let next = chat.log.length;
+    for (const t of todo) t.at = ++next;
+    busy[id] = true;
+    keepAwake(true);
+    stopRequested[id] = false;
+    activeChatId = id;
+    setStatus();
+    const chunks = stateChunks(todo);
+    progress[id] = { done: 0, total: chunks.length + Math.floor((stages(chat).unchaptered + todo.length) / chapterSize()), step: 'Starting…' };
+    renderPanel();
+    const job = async (kind, label, fn) => {
+      const t0 = Date.now();
+      setStep(id, label + '…');
+      try { const r = await fn(); logJob(chat, { kind, label, ok: true, ms: Date.now() - t0 }); progress[id].done++; return r; }
+      catch (e) { if (!e.stopped) logJob(chat, { kind, label, ok: false, ms: Date.now() - t0, error: String(e.message || e).slice(0, 200) }); throw e; }
+    };
+    try {
+      for (const ch of chunks) {
+        const range = ch.length === 1 ? 'reply ' + ch[0].at : 'replies ' + ch[0].at + '–' + ch[ch.length - 1].at;
+        await job('summarise', 'Read ' + range + ' into the story state', async () => {
+          const r = await readIntoState(chat, ch);
+          return r.accepted.length + ' changes';
+        });
+        chat.processedIds = chat.processedIds.concat(ch.map((x) => x.id)).slice(-300);
+        chat.lastUpdate = Date.now();
+        chat.lastError = '';
+        // Saved after every request: a stopped or failed run goes on from here.
+        await saveChat(chat);
+        renderPanel();
+        await writeChapters(chat, job, true);
+      }
+      await writeChapters(chat, job, false);
+      await saveChat(chat);
+      await refreshMemoryMessage(chat);
+      return 'done';
+    } catch (e) {
+      if (e.stopped) { await saveChat(chat); toast('Stopped. What was finished is kept; tap "Update now" to continue.'); return 'stopped'; }
+      chat.lastError = String(e.message || e);
+      await saveChat(chat);
+      toast('Story update failed: ' + chat.lastError, true);
+      return 'failed';
+    } finally {
+      busy[id] = false;
+      if (!anyBusy()) keepAwake(false);
+      delete progress[id];
+      setStatus();
+      renderPanel();
+    }
+  }
+
+  // A rewind: the reply numbered n (or a message before it) was deleted, edited or redone, so the
+  // story goes on from there. Everything from reply n on is dropped and the state rebuilt from
+  // its history, with no keeper request; the new replies are read as they come.
+  function rewindToReply(chat, n) {
+    rewindState(chat, n);
+    const gone = new Set(chat.log.filter((e) => e.at >= n).map((e) => e.id));
+    chat.log = chat.log.filter((e) => e.at < n);
+    chat.processedIds = chat.processedIds.filter((x) => !gone.has(x));
+    // A chapter that held a dropped reply is written again once its replies are back.
+    const firstBad = chat.chapters.findIndex((c, i) => chat.log.filter((e) => e.chapter === i).length < chapterSize());
+    if (firstBad >= 0) {
+      chat.chapters = chat.chapters.slice(0, firstBad);
+      for (const e of chat.log) if (e.chapter != null && e.chapter >= firstBad) e.chapter = null;
+    }
+    logJob(chat, { kind: 'check', label: 'Went back to before reply ' + n + ': ' + gone.size + ' later repl' + (gone.size === 1 ? 'y' : 'ies') + ' and their changes dropped (no keeper requests)', ok: true, ms: 0 });
+  }
+
+  // ---------------------------------------------------------------------------
+  // The pinned message, built from the state
+  // ---------------------------------------------------------------------------
+  function statePinned(chat) {
+    const s = chat.state || emptyState();
+    const now = chat.log.length;
+    const name = (id) => (s.chars[id] ? s.chars[id].name : id);
+    const live = (items) => (items || []).filter((i) => !i.retired);
+    const out = [];
+    if (chat.pinned && chat.pinned.trim()) out.push('## Must remember\n' + chat.pinned.trim());
+    if (s.rules.length) out.push('## Rules\n' + s.rules.map((r) => '- ' + r.text).join('\n'));
+    const time = s.world.time;
+    const here = Object.values(s.chars).filter((c) => c.kind === 'person' && live(c.fields.where).length);
+    const nowLines = [];
+    if (time) nowLines.push('- Time: ' + time.text);
+    for (const c of here) {
+      const w = live(c.fields.where)[0], d = live(c.fields.doing)[0], f = live(c.fields.feeling)[0];
+      nowLines.push('- ' + c.name + ': ' + w.text + (d ? '; ' + d.text : '') + (f ? '; feeling ' + f.text : ''));
+    }
+    if (nowLines.length) out.push('## Now\n' + nowLines.join('\n'));
+    const order = { active: 0, waiting: 1, dormant: 2 };
+    const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])
+      .sort((a, b) => order[a[1]] - order[b[1]] || ({ major: 0, minor: 1, routine: 2 }[a[0].level] - { major: 0, minor: 1, routine: 2 }[b[0].level]) || a[0].openedAt - b[0].openedAt);
+    if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
+    const secrets = Object.values(s.secrets);
+    if (secrets.length) {
+      out.push('## Who knows what\n(Characters only know the secrets listed for them; never let anyone act on a secret they do not know.)\n' + secrets.map((x) => {
+        const k = Object.entries(x.knows);
+        const who = (kind) => k.filter(([, v]) => v.kind === kind).map(([w, v]) => name(w) + (v.belief ? ' (wrongly believes ' + v.belief + ')' : '')).join(', ');
+        return '- ' + x.text + ' (' + name(x.owner) + '\'s). Knows: ' + who('knows') + (who('suspects') ? '. Suspects: ' + who('suspects') : '') + (who('believes') ? '. Believes otherwise: ' + who('believes') : '');
+      }).join('\n'));
+    }
+    const LABEL = { basics: 'Basics', appearance: 'Appearance', personality: 'Personality', values: 'Values', motivations: 'Motivations', fears: 'Fears & insecurities', conflicts: 'Inner conflicts', style: 'How they talk & show affection', patterns: 'Usual reactions', skills: 'Skills', likes: 'Likes', dislikes: 'Dislikes', boundaries: 'Boundaries', backstory: 'Backstory', development: 'How they have changed', wants: 'Wants now' };
+    const chars = Object.values(s.chars).filter((c) => c.kind === 'person');
+    if (chars.length) {
+      out.push('## Characters\n' + chars.map((c) => {
+        const L = ['### ' + c.name + (c.aliases.length ? ' (' + c.aliases.join(', ') + ')' : '')];
+        for (const f of Object.keys(LABEL)) {
+          const v = live(c.fields[f]).filter((i) => !TRAIT_FIELDS.has(f) || established(i));
+          if (v.length) L.push('- ' + LABEL[f] + ': ' + v.map((i) => i.text).join('; '));
+        }
+        for (const [o, v] of Object.entries(c.views)) {
+          const b = s.bonds[bondKey(c.id, o)];
+          L.push('- Towards ' + name(o) + ': ' + Object.entries(v).map(([p, x]) => ({ feelings: 'feels', trust: 'trust', thinks: 'sees it as', intends: 'intends' }[p] + ' ' + x.text)).join('; ') + (b && b.stands ? ' (where they stand: ' + b.stands.text + ')' : ''));
+        }
+        return L.join('\n');
+      }).join('\n\n'));
+    }
+    const groups = Object.values(s.groups);
+    if (groups.length) out.push('## Groups\n' + groups.map((g) => '- ' + g.name + ': ' + g.members.map(name).join(', ') + Object.entries(g.parts).map(([p, xs]) => '. ' + p[0].toUpperCase() + p.slice(1) + ': ' + xs.map((x) => x.text).join('; ')).join('')).join('\n'));
+    const things = Object.values(s.chars).filter((c) => c.kind !== 'person');
+    const world = Object.values(s.world).filter((w) => w !== time);
+    if (world.length || things.length) out.push('## World\n' + world.map((w) => '- ' + w.key + ': ' + w.text).concat(things.map((c) => '- ' + c.name + ' (' + c.kind + ')' + ['basics', 'appearance', 'backstory'].map((f) => live(c.fields[f])[0]).filter(Boolean).map((i) => ': ' + i.text).join(''))).join('\n'));
+    const moments = s.moments.filter((m) => m.level === 'major' || m.at > now - 30);
+    if (moments.length) out.push('## Story moments\n' + moments.map((m) => '- (reply ' + m.at + ') ' + m.who.map(name).join(', ') + ': ' + m.text +
+      [['impact', 'it left'], ['consequence', 'since then'], ['resolution', 'resolved'], ['lingering', 'still']].filter(([k]) => m[k]).map(([k, w]) => '; ' + w + ': ' + m[k]).join('')).join('\n'));
+    if (chat.chapters.length) out.push('## History, chapter by chapter\n' + chaptersText(chat, Infinity));
+    return out.join('\n\n');
+  }
+  function buildStatePlan(chat) {
+    if (chat.awaitingRebuild) return null;
+    const head = statePinned(chat);
+    if (!head.trim()) return null;
+    return {
+      prefix: MEM_START + '\n(Background notes for story continuity. Use them silently; do not quote, mention or reply to them.)\n\n',
+      suffix: '\n' + MEM_END, head, tail: '', charTitle: 'Characters', core: [], extra: [], log: [], budget: Infinity,
+    };
+  }
+
 
   // ---------------------------------------------------------------------------
   // Memory injection
@@ -1057,6 +1727,7 @@
   }
 
   function buildPlan(chat, size) {
+    if (stateMode(chat)) return buildStatePlan(chat);
     if (factsMode(chat)) return buildFactsPlan(chat, size);
     const head = [];
     const budget = size || Math.max(2000, Number(settings.injectBudget) || DEFAULT_SETTINGS.injectBudget);
@@ -1427,13 +2098,13 @@
   // While bots are being compared, every keeper request goes to the bot under
   // test (in its own helper chat), and its raw answer is kept for the report.
   const compare = { slug: null, slot: 0, raw: null, running: false };
-  async function callLLM(system, user, slot = 0) {
-    const out = compare.slug ? await callMiniApps(system + '\n\n' + user, compare.slot) : await callLLMWith(system, user, slot);
+  async function callLLM(system, user, slot = 0, opts = {}) {
+    const out = compare.slug ? await callMiniApps(system + '\n\n' + user, compare.slot) : await callLLMWith(system, user, slot, opts);
     if (compare.raw) compare.raw.push(String(out || ''));
     return out;
   }
 
-  async function callLLMWith(system, user, slot = 0) {
+  async function callLLMWith(system, user, slot = 0, opts = {}) {
     const s = settings;
     const model = s.model || DEFAULT_MODELS[s.provider] || '';
     // (This tab may have started before the key was saved, or in another tab: look again.)
@@ -1453,7 +2124,7 @@
       const d = await postJSON(base + '/chat/completions', {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + s.apiKey,
-      }, { model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] });
+      }, Object.assign({ model, max_tokens: 8192, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }, opts.json ? { response_format: { type: 'json_object' } } : {}));
       return (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '';
     }
     if (s.provider === 'gemini') {
@@ -3823,6 +4494,7 @@
 
   // Runs organize() and records what it fixed in the Activity list.
   function tidy(chat) {
+    if (stateMode(chat)) return []; // (the State format keeps itself tidy through its rules)
     const fixes = cleanChat(chat).concat(organize(chat));
     chat.checked = Date.now();
     if (fixes.length) logJob(chat, { kind: 'check', label: 'Tidied the memory: ' + fixes.slice(0, 8).join('; ') + (fixes.length > 8 ? '; …' : ''), ok: true, ms: 0 });
@@ -3851,6 +4523,7 @@
   // write chapters. all = fold everything waiting now (not only every
   // foldEvery replies). Returns 'done', 'stopped', 'failed' or 'skipped'.
   async function updateMemory(id, msgs, { force = false, noHold = false } = {}) {
+    if (stateMode(await getChat(id, true))) return updateState(id, msgs, { force, noHold });
     const chat = await getChat(id, true);
     if (busy[id] || compare.running || (!chat.enabled && !force)) return 'skipped';
     // A first read of the chat starts at its beginning: note the greeting.
@@ -4245,6 +4918,7 @@
     return written;
   }
   async function runRelationships(id) {
+    if (stateMode(await getChat(id, false))) { toast('Not needed any more: the story state keeps this up to date itself.'); return 'skipped'; }
     const chat = await getChat(id, true);
     return withBusy(id, 1, async () => {
       const t0 = Date.now();
@@ -4561,6 +5235,7 @@
     return c;
   }
   async function runSortFacts(id) {
+    if (stateMode(await getChat(id, false))) { toast('Not needed any more: the story state keeps this up to date itself.'); return 'skipped'; }
     const chat = await getChat(id, true);
     return withBusy(id, 1, async () => {
       const t0 = Date.now();
@@ -4704,6 +5379,7 @@
   }
 
   async function runReconcile(id) {
+    if (stateMode(await getChat(id, false))) { toast('Not needed any more: the story state keeps this up to date itself.'); return 'skipped'; }
     const chat = await getChat(id, true);
     return withBusy(id, 1, async () => {
       const t0 = Date.now();
@@ -5454,9 +6130,9 @@
       'No commentary. Answer with the short version only.',
     ].join('\n');
   }
-  const chaptersToShorten = (chat) => (factsMode(chat) && settings.momentsShown !== 'all' ? chat.chapters.filter((c, i) => !c.short && i < chat.chapters.length - FULL_CHAPTERS).length : 0);
+  const chaptersToShorten = (chat) => ((factsMode(chat) || stateMode(chat)) && settings.momentsShown !== 'all' ? chat.chapters.filter((c, i) => !c.short && i < chat.chapters.length - FULL_CHAPTERS).length : 0);
   async function shortenChapters(chat, job, max = SHORTEN_PER_UPDATE) {
-    if (!factsMode(chat) || settings.momentsShown === 'all') return;
+    if (!(factsMode(chat) || stateMode(chat)) || settings.momentsShown === 'all') return;
     let n = 0;
     for (let i = 0; i < chat.chapters.length - FULL_CHAPTERS && n < max; i++) {
       const c = chat.chapters[i];
@@ -5564,7 +6240,7 @@
     const parts = splitStory(texts.filter(Boolean).join('\n\n'));
     if (!parts.length) throw new Error('the files have no text');
     const id = 'import-' + uuid4();
-    const imp = Object.assign(newChat(id), { format: 'facts', enabled: true, importedFrom: list.map((f) => f.name).join(', '), setupCast: { text: '', cast: [], imported: true } });
+    const imp = Object.assign(newChat(id), { format: 'state', enabled: true, importedFrom: list.map((f) => f.name).join(', '), setupCast: { text: '', cast: [], imported: true } });
     chats[id] = imp;
     const msgs = [];
     parts.forEach((p, i) => { msgs.push({ id: id + '-u' + i, role: 'user', text: '(continue)' }); msgs.push({ id: id + '-a' + i, role: 'assistant', text: p }); });
@@ -6097,6 +6773,25 @@
     // own loss is noticed when it is next updated); the others still count.
     ids = ids.filter(Boolean).map(String).filter((x) => x !== chat?.pinnedMemoryId);
     if (!chat || !ids.length) return;
+    // The story state: go back to before the first reply that is gone or changed (a changed
+    // message of the user's takes the reply after it with it).
+    if (stateMode(chat)) {
+      const set = new Set(ids);
+      const seenList = seenMsgs[cid] ? [...seenMsgs[cid].values()] : [];
+      if (!changed && seenMsgs[cid]) for (const x of ids) { seenMsgs[cid].delete(x); deletedMsgs.add(x); }
+      let at = Math.min(...chat.log.filter((e) => set.has(e.id)).map((e) => e.at));
+      if (changed) {
+        const i = seenList.findIndex((m) => set.has(m.id) && m.role === 'user');
+        const next = i >= 0 ? seenList.slice(i + 1).find((m) => m.role === 'assistant') : null;
+        const e = next && chat.log.find((x) => x.id === next.id);
+        if (e) at = Math.min(at, e.at);
+      }
+      if (!Number.isFinite(at)) return;
+      rewindToReply(chat, at);
+      await saveChat(chat);
+      if (cid === currentId) renderPanel();
+      return;
+    }
     const gone = new Set(ids);
     const hit = chat.log.filter((e) => gone.has(e.id));
     const seen = seenMsgs[cid] ? [...seenMsgs[cid].values()] : [];
@@ -6222,7 +6917,7 @@
   const refreshing = {};
   const PINNED_TEXT_LABEL = '(My earlier message from when this note was pinned. It was answered long ago; it is not what happens next.)';
   async function refreshMemoryMessage(chat) {
-    if (!settings.memoryMessage || !settings.pinMemory || !chat.pinnedMemoryId) return;
+    if (!settings.memoryMessage || !settings.pinMemory || !chat.pinnedMemoryId || chat.awaitingRebuild) return;
     // One at a time per chat; a change meanwhile is picked up right after.
     if (refreshing[chat.id]) { refreshing[chat.id].again = true; return; }
     refreshing[chat.id] = {};
@@ -6397,7 +7092,7 @@
   async function fullCheck(id) {
     if (fullChecked.has(id) || helperIds.has(id)) return;
     const chat = await getChat(id, false);
-    if (!chat || !chat.enabled || !chat.log.length) return;
+    if (!chat || !chat.enabled || !chat.log.length || stateMode(chat)) return; // (State: deleted or changed replies are a rewind)
     if (busy[id]) { setTimeout(() => fullCheck(id), 20000 * TIME_SCALE); return; }
     fullChecked.add(id);
     let msgs;
@@ -7010,9 +7705,18 @@
       el('div', { 'data-memtab': 'story', style: memTab === 'story' || allMemTabs ? undefined : 'display:none' },
       el('label', {}, '📌 Pinned facts (never changed automatically, always sent)'),
       pinned,
-      el('label', {}, '📖 The story now (current scene, open threads, world & timeline; always sent)'),
-      mem,
-      el('div', { class: 'hint' }, mem.value.length + ' characters.'),
+      ...(stateMode(chat) ? [
+        // (Phase 4 brings proper views; for now the state as the story AI reads it.)
+        el('label', {}, '🧭 The story state (as the story AI reads it)'),
+        el('textarea', { readonly: true, rows: 18 }, statePinned(chat) || 'Empty so far. It fills in as the story goes on (or tap "Rebuild from whole chat").'),
+        el('div', { class: 'hint' }, Object.keys((chat.state || {}).chars || {}).length + ' characters, ' + Object.keys((chat.state || {}).threads || {}).length + ' threads, ' +
+          Object.keys((chat.state || {}).secrets || {}).length + ' secrets, ' + (chat.stateLog || []).length + ' changes so far.'),
+        chat.stateReport ? el('details', { class: 'entrybox' }, el('summary', {}, 'Last update (' + chat.stateReport.replies + '): ' + chat.stateReport.applied + ' changes applied, ' + chat.stateReport.rejected.length + ' refused'),
+          el('div', { class: 'hint' }, ...chat.stateReport.rejected.map(([c, why]) => el('div', {}, '✗ ' + why + ' — ' + c)))) : null,
+      ] : [
+        el('label', {}, '📖 The story now (current scene, open threads, world & timeline; always sent)'),
+        mem,
+        el('div', { class: 'hint' }, mem.value.length + ' characters.')]),
       logView(chat)),
       el('div', { 'data-memtab': 'chapters', style: memTab === 'chapters' || allMemTabs ? undefined : 'display:none' },
       el('label', {}, '📚 Chapters (' + chat.chapters.length + ')'),
@@ -7205,23 +7909,9 @@
     return (bad.length ? '⚠ ' + bad.join(', ') : 'OK') + facts + moments;
   }
 
-  // The memory format of this story, and the switch.
+  // A story from the old version: waiting for its rebuild.
   function formatLine(chat) {
-    const facts = factsMode(chat);
-    const missing = chat.log.filter((e) => !e.records && e.text).length;
-    return el('div', {}, 'Memory format: ', el('b', {}, facts ? 'Facts (new)' : 'Classic'),
-      facts ? ' — characters are built from ' + allRecords(chat).length + ' facts' + (missing ? '; ' + missing + ' summaries have no facts yet (tap "Take facts from summaries")' : '') + '. ' : ' — ',
-      el('button', { class: 'btn', onclick: async () => {
-        if (busy[chat.id]) { toast('The memory is being updated right now — try again in a moment'); return; }
-        if (facts) {
-          if (!confirm('Switch this story back to the classic format? The characters go back to how they were before the switch (later changes in the facts format are not carried over).')) return;
-          await switchFormat(chat, 'classic');
-          return;
-        }
-        if (!confirm('Switch this story to the new facts format? The memory keeper will only take facts out of each reply, and Story Manager builds the characters from them (newest wins, nothing moves to the wrong person). ' +
-          'Your current characters are kept, so you can switch back. Next: tap "Take facts from summaries" (about ' + Math.ceil(chat.log.length / EXTRACT_PER) + ' requests), or Rebuild from whole chat.')) return;
-        await switchFormat(chat, 'facts');
-      } }, facts ? 'Switch back to classic' : 'Switch to the facts format'));
+    return chat.awaitingRebuild ? el('div', { class: 'error' }, '⚠ This story was made by the old Story Manager. Its pinned memory message stays as it is until you tap "Rebuild from whole chat" below, which builds its story state (about one keeper request per 20 replies).') : null;
   }
 
   // Which versions of Story Manager made this story's memory.
@@ -7864,7 +8554,6 @@
       el('div', { class: 'hint' }, 'The pinned message is edited (without a new reply) whenever the memory changes, so your new messages carry no memory and the chat stays short. If an edit fails, the memory is attached to messages again.'),
       el('div', { class: 'row' }, f.hideHelpers, el('label', { for: 'smx-hide' }, 'Hide the helper chats from MiniApps\' chat lists')),
       el('div', { class: 'row' }, f.autoEnable, el('label', { for: 'smx-auto' }, 'Automatically manage new chats')),
-      el('label', {}, 'Memory format for new stories'), f.newFormat,
       el('label', {}, 'Characters and history in the pinned message'), f.momentsShown,
       el('label', {}, 'Open Threads in the pinned message'), f.threadsShown,
       el('div', { class: 'row' }, f.blockSounds, el('label', { for: 'smx-sounds' }, 'Block MiniApps\' own sounds (so your music is not paused)')),

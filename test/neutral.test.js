@@ -4,7 +4,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const src = ['story-manager.user.js', 'story-manager-v4.user.js'].map((f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8')).join('\n')
+const src = fs.readFileSync(path.join(__dirname, '..', 'story-manager.user.js'), 'utf8')
   .split('\n').filter((l) => !/^\s*\/\//.test(l)).map((l) => l.replace(/\s\/\/ .*$/, '')).join('\n');
 const names = new Set(['Jacek', 'Karina', 'Winter', 'Miyeon', 'Shuhua', 'Yujin', 'Wonyoung', 'Chaewon', 'Giselle', 'Ningning', 'Leeseo', 'Ahyeon', 'Irene', 'Tiffany', 'Minsoo', 'aespa', 'BABYMONSTER', 'Inkigayo']);
 const dir = path.join(__dirname, 'data');

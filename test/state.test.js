@@ -234,5 +234,126 @@ test('nothing refers to what does not exist; replies outside what was read are r
   assert.strictEqual(r.rejected.length, 5, why(r));
 });
 
-console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');
-process.exitCode = failed ? 1 : 0;
+// ---- Phase 2: reading replies into the state (with a fake keeper), rewinds, the pinned message ----
+const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---------------------------------------------------------------------------\n  // Memory injection'));
+const pipe = new Function('stub', core + `
+  const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop } = stub;
+  const callLLM = (...a) => stub.callLLM(...a);
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+const stub = {
+  MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
+  settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
+  answers: [], asked: [], callLLM: async (system, user) => { stub.asked.push(user); return stub.answers.shift(); },
+};
+const P = pipe(stub);
+const newStory = () => ({ state: P.emptyState(), stateLog: [], log: [], chapters: [], processedIds: [], pinned: '' });
+const tests2 = [];
+const test2 = (name, fn) => tests2.push([name, fn]);
+
+test2('a keeper answer is checked and applied; summaries kept per reply; refused changes reported', async () => {
+  const chat = newStory();
+  stub.answers.push('```json\n' + JSON.stringify({
+    summaries: [{ reply: 1, text: 'Mira promised Ren a trip to the lanterns.' }, { reply: 2, text: 'They went.' }],
+    changes: [
+      { op: 'addChar', id: 'mira', name: 'Mira', at: 1, type: 'event', certainty: 'explicit' },
+      { op: 'addChar', id: 'ren', name: 'Ren', at: 1, type: 'event', certainty: 'explicit' },
+      { op: 'addThread', id: 'lanterns', owners: ['mira'], kind: 'promise', text: 'take Ren to the lanterns', at: 1, type: 'event', certainty: 'explicit' },
+      { op: 'status', thread: 'lanterns', status: 'done', how: 'they went', quote: 'walked under the lanterns', at: 2, type: 'event', certainty: 'explicit' },
+      { op: 'status', thread: 'lanterns', status: 'cancelled', quote: 'not in the text at all', at: 2, type: 'event', certainty: 'explicit' }],
+  }) + '\n```');
+  const items = [{ id: 'a1', at: 1, text: 'Mira promised Ren the lanterns.', prompt: 'hi' }, { id: 'a2', at: 2, text: 'They walked under the lanterns.', prompt: '' }];
+  const r = await P.readIntoState(chat, items);
+  assert.strictEqual(r.accepted.length, 4, JSON.stringify(r.rejected));
+  assert.strictEqual(chat.state.threads.lanterns.status, 'done');
+  assert.strictEqual(chat.log.length, 2);
+  assert(/promised/.test(chat.log[0].text) && chat.log[0].at === 1 && chat.log[0].folded);
+  assert.strictEqual(chat.stateReport.rejected.length, 1);
+  assert(/\[R1 — the user wrote before it\]\nhi/.test(stub.asked[0]) && /THE STATE NOW/.test(stub.asked[0]));
+});
+
+test2('an unreadable answer is asked for once more; twice unreadable fails without changing anything', async () => {
+  const chat = newStory();
+  stub.answers.push('sorry, here you go: not json', JSON.stringify({ summaries: [], changes: [{ op: 'addChar', id: 'ren', name: 'Ren', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'Ren arrived.' }]);
+  assert(chat.state.chars.ren && /could not be read/.test(stub.asked[stub.asked.length - 1]));
+  const before = JSON.stringify(chat.state);
+  stub.answers.push('no', 'still no');
+  await assert.rejects(() => P.readIntoState(chat, [{ id: 'a2', at: 2, text: 'x' }]), /could not be read/);
+  assert.strictEqual(JSON.stringify(chat.state), before);
+});
+
+test2('the keeper sees the state with its IDs: open threads, closed ones not to add again, secrets', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ summaries: [], changes: [
+    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'note', char: 'ren', field: 'personality', text: 'stubborn', at: 1 },
+    { op: 'addThread', id: 'forger', owners: ['ren'], text: 'find the forger', level: 'major', at: 1 },
+    { op: 'addThread', id: 'tea', owners: ['ren'], text: 'make tea', at: 1 },
+    { op: 'status', thread: 'tea', status: 'done', quote: 'Ren made the tea for everyone', at: 2 },
+    { op: 'addSecret', id: 'past', owner: 'ren', text: 'he was a thief', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }, { id: 'a2', at: 2, text: 'Ren made the tea for everyone.' }]);
+  const v = P.stateView(chat);
+  assert(/\[ren\] Ren/.test(v) && /\[stubborn\] stubborn \(seen once\)/.test(v));
+  assert(/OPEN THREADS\n- \[forger\]/.test(v) && /RECENTLY CLOSED[\s\S]*\[tea\] done/.test(v) && /\[past\] ren: he was a thief · ren/.test(v));
+});
+
+test2('chunks: in order, at most 20 replies and the size limit each', () => {
+  const items = Array.from({ length: 45 }, (_, i) => ({ id: 'a' + i, text: 'x'.repeat(1000) }));
+  assert.deepStrictEqual(P.stateChunks(items).map((c) => c.length), [20, 20, 5]);
+  const big = Array.from({ length: 5 }, (_, i) => ({ id: 'b' + i, text: 'x'.repeat(25000) }));
+  assert.deepStrictEqual(P.stateChunks(big).map((c) => c.length), [2, 2, 1]);
+});
+
+test2('the replies of a chat: the greeting is not one; each has the user message before it (without the memory block)', () => {
+  const chat = Object.assign(newStory(), { greetingId: 'g' });
+  const r = P.storyReplies(chat, [{ id: 'g', role: 'assistant', text: 'Welcome!' }, { id: 'u1', role: 'user', text: '[[STORY-MEMORY]]notes[[/STORY-MEMORY]]\nI wave.' }, { id: 'a1', role: 'assistant', text: 'She waves back.' }]);
+  assert.deepStrictEqual(r, [{ id: 'a1', text: 'She waves back.', prompt: 'I wave.' }]);
+});
+
+test2('a rewind drops the later replies, their changes and the chapters they were in, with no keeper request', async () => {
+  const chat = newStory();
+  const asked = stub.asked.length;
+  for (let i = 1; i <= 7; i++) {
+    stub.answers.push(JSON.stringify({ summaries: [{ reply: i, text: 'r' + i }], changes: i === 1 ? [{ op: 'addChar', id: 'ren', name: 'Ren', at: 1 }] : [{ op: 'moment', who: ['ren'], text: 'event ' + i, at: i }] }));
+    await P.readIntoState(chat, [{ id: 'a' + i, at: i, text: 'x' }]);
+    chat.processedIds.push('a' + i);
+  }
+  chat.chapters = [{ title: 'one', text: '…' }];
+  for (const e of chat.log.slice(0, 5)) e.chapter = 0;
+  const calls = stub.asked.length;
+  P.rewindToReply(chat, 4);
+  assert.strictEqual(stub.asked.length, calls);
+  assert.deepStrictEqual(chat.log.map((e) => e.at), [1, 2, 3]);
+  assert.deepStrictEqual(chat.state.moments.map((m) => m.text), ['event 2', 'event 3']);
+  assert.strictEqual(chat.chapters.length, 0, 'the chapter that held reply 4 is written again later');
+  assert(chat.log.every((e) => e.chapter == null) && !chat.processedIds.includes('a4'));
+  assert(asked >= 0);
+});
+
+test2('the pinned message: open threads (dormant ones still there), who knows what, two-sided views, moments with their weight; traits seen once left out', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ summaries: [], changes: [
+    { op: 'addChar', id: 'mira', name: 'Mira', at: 1 }, { op: 'addChar', id: 'ren', name: 'Ren', at: 1 },
+    { op: 'note', char: 'ren', field: 'personality', text: 'stubborn', at: 1 }, { op: 'note', char: 'ren', field: 'skills', text: 'fencing', at: 1 },
+    { op: 'view', from: 'mira', to: 'ren', part: 'feelings', text: 'secretly in love', at: 1 },
+    { op: 'addThread', id: 'old', owners: ['ren'], kind: 'promise', text: 'repay Mira', at: 1 },
+    { op: 'addSecret', id: 'crush', owner: 'mira', text: 'Mira loves Ren', at: 1 },
+    { op: 'knows', secret: 'crush', who: 'ren', kind: 'suspects', at: 1, type: 'suspicion' },
+    { op: 'moment', id: 'fight', who: ['mira', 'ren'], level: 'major', text: 'a bitter argument', impact: 'Mira felt unseen', at: 1 },
+    { op: 'world', key: 'time', text: 'a cold evening in autumn', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  for (let i = 0; i < 80; i++) chat.log.push({ id: 'f' + i, at: i + 2, text: 'x', folded: true });
+  const t = P.statePinned(chat);
+  assert(/## Open threads\n- Ren \(promise, dormant\): repay Mira/.test(t), t);
+  assert(/Mira loves Ren \(Mira's\)\. Knows: Mira\. Suspects: Ren/.test(t), t);
+  assert(/### Mira\n- Towards Ren: feels secretly in love/.test(t), t);
+  assert(/Skills: fencing/.test(t) && !/stubborn/.test(t), t);
+  assert(/a bitter argument; it left: Mira felt unseen/.test(t) && /Time: a cold evening/.test(t), t);
+  const plan = P.buildStatePlan(chat);
+  assert(plan.head === t && plan.budget === Infinity);
+});
+
+(async () => {
+  for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
+  console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');
+  process.exitCode = failed ? 1 : 0;
+})();

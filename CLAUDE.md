@@ -3,5 +3,6 @@
 - **No arbitrary size limits on the pinned memory message.** Never add a character/token cap that cuts or shrinks it, and never send a smaller version than the full memory. Reduce size only by removing what is genuinely redundant or out of date (duplicates, finished goals, old states), never by a fixed limit.
 - Explain and ask before building anything; bug fixes for reported breakage are fine.
 - Fixes must work for any story, never just one (no story names or story-specific rules in the code; `test/neutral.test.js` checks this).
+- **No band-aid fixes.** Find and fix the root cause, so the fix holds for any and all stories, not just the export being looked at. A workaround (tolerating bad input, guessing a missing value) is only a safety net behind a real fix, never instead of one, and say plainly which is which.
 - Do not run the browser test suite (`test/e2e.test.js`); release after the unit, genre and real-story tests.
 - Keep exported test stories (`test/data/`) out of git.

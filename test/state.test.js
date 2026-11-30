@@ -605,6 +605,86 @@ test2('size diagnostics: pinned message, the keeper\'s view, growth (measured on
   assert(/pinned message \d+ characters/.test(t) && /% of its context/.test(t) && /per 100 replies/.test(t), t);
 });
 
+// ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----
+const viewsSrc = src.slice(src.indexOf('  const STATE_LABEL = {'), src.indexOf('  // A story from the old version: waiting for its rebuild.'));
+function fakeDom() {
+  const mk = (tag) => ({ tag, kids: [], attrs: {}, listeners: {}, className: '',
+    append(...k) { this.kids.push(...k); }, replaceChildren(...k) { this.kids = k; }, setAttribute(k, v) { this.attrs[k] = v; },
+    addEventListener(e, f) { (this.listeners[e] = this.listeners[e] || []).push(f); }, get children() { return this.kids.filter((k) => typeof k === 'object'); },
+    get text() { return this.kids.map((k) => (typeof k === 'object' ? k.text : String(k))).join(' '); } });
+  return { createElement: mk };
+}
+const V = new Function('stub', 'document', core + `
+  const { busy, toast, saveChat, renderPanel, prompt, confirm } = stub;
+  function el(tag, attrs, ...kids) { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs || {})) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v != null && v !== false) e.setAttribute(k, v); } for (const kid of kids.flat()) if (kid != null) e.append(kid); return e; }
+  ` + viewsSrc + '\nreturn { stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
+const vstub = { busy: {}, toasts: [], toast: (m) => vstub.toasts.push(m), saveChat: async () => {}, renderPanel: () => {}, answers: [], prompt: () => vstub.answers.shift(), confirm: () => true };
+const VV = V(vstub, fakeDom());
+const viewChat = () => {
+  const chat = { state: VV.emptyState(), stateLog: [], log: [{ id: 'a1', at: 1, run: 'r1' }, { id: 'a2', at: 2, run: 'r1' }], processedIds: ['a1', 'a2'], statePortraits: {} };
+  const r = VV.applyChanges(chat.state, [
+    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 },
+    { op: 'note', char: 'ren', field: 'likes', text: 'tea', at: 1 }, { op: 'view', from: 'mira', to: 'ren', part: 'feelings', text: 'in love', at: 1 },
+    { op: 'addThread', id: 'trip', owners: ['ren'], kind: 'promise', text: 'take Mira to the coast', at: 2 }], { maxAt: 2, run: 'r1' });
+  chat.state = r.state; chat.stateLog = r.log;
+  return chat;
+};
+const open = (d) => { d.open = true; (d.listeners.toggle || []).forEach((f) => f()); return d; };
+const find = (node, pred) => { if (!node || typeof node !== 'object') return null; if (pred(node)) return node; for (const k of node.kids) { const x = find(k, pred); if (x) return x; } return null; };
+
+test2('panel: characters open to their lines; correcting a line is "your edit", shown in Changes and undoable', async () => {
+  const chat = viewChat();
+  const list = VV.stateCharactersView(chat);
+  const ren = list.kids.find((d) => /^Ren/.test(d.kids[0].text));
+  open(ren);
+  assert(/Likes: tea/.test(ren.text), ren.text);
+  const fix = find(ren, (n) => n.tag === 'button' && n.attrs.title === 'Correct this');
+  vstub.answers.push('green tea');
+  await fix.listeners.click[0]();
+  const likes = chat.state.chars.ren.fields.likes.filter((i) => !i.retired);
+  assert(likes.length === 1 && likes[0].text === 'green tea' && likes[0].by === 'user', JSON.stringify(likes));
+  const changes = VV.stateChangesView(chat);
+  const mine = changes.kids.find((d) => d.kids && /^Your edit/.test((d.kids[0] || {}).text || ''));
+  assert(mine, changes.text);
+  open(mine);
+  assert(/Ren — Likes: green tea/.test(mine.text), mine.text);
+});
+
+test2('panel: threads by status; marking one done by hand needs no quote; it can be opened again', async () => {
+  const chat = viewChat();
+  let v = VV.stateThreadsView(chat);
+  assert(/▶ Open \(1\)/.test(v.text) && /take Mira to the coast/.test(v.text), v.text);
+  vstub.answers.push('they went last weekend');
+  await find(v, (n) => n.tag === 'button' && n.attrs.title === 'Done').listeners.click[0]();
+  assert.strictEqual(chat.state.threads.trip.status, 'done');
+  v = VV.stateThreadsView(chat);
+  assert(/Closed \(1\)/.test(v.text));
+  await find(v, (n) => n.tag === 'button' && n.attrs.title === 'Open again').listeners.click[0]();
+  assert.strictEqual(chat.state.threads.trip.status, 'active');
+});
+
+test2('panel: rules are added and removed by hand only; a locked line is never changed by the keeper', async () => {
+  const chat = viewChat();
+  vstub.answers.push('Nobody dies');
+  await find(VV.stateRulesView(chat), (n) => n.tag === 'button' && /Add a rule/.test(n.text)).listeners.click[0]();
+  assert.deepStrictEqual(chat.state.rules.map((r) => r.text), ['Nobody dies']);
+  await find(VV.stateRulesView(chat), (n) => n.tag === 'button' && n.attrs.title === 'Remove this rule').listeners.click[0]();
+  assert.strictEqual(chat.state.rules.length, 0);
+  const ren = open(VV.stateCharactersView(chat).kids.find((d) => /^Ren/.test(d.kids[0].text)));
+  await find(ren, (n) => n.tag === 'button' && /Lock/.test(n.attrs.title || '')).listeners.click[0]();
+  const r = VV.applyChanges(chat.state, [{ op: 'note', char: 'ren', field: 'likes', item: chat.state.chars.ren.fields.likes[0].id, text: 'coffee', at: 3 }, { op: 'drop', char: 'ren', field: 'likes', item: chat.state.chars.ren.fields.likes[0].id, at: 3 }], { maxAt: 3 });
+  assert(r.rejected.some(([, w]) => /locked/.test(w)), JSON.stringify(r.rejected));
+});
+
+test2('your edits survive a rewind to before them (unless what they are about is gone)', () => {
+  const c = story(['a', 'b', 'c', 'd']);
+  c.apply(cast('Ren'));
+  c.apply([{ op: 'addChar', id: 'bo', name: 'Bo', at: 3 }]);
+  c.apply([{ op: 'note', char: 'ren', field: 'likes', text: 'tea', at: 4, by: 'user' }, { op: 'note', char: 'bo', field: 'likes', text: 'cake', at: 4, by: 'user' }, { op: 'rule', text: 'Nobody dies', at: 4, by: 'user' }]);
+  lib.rewindState(c, 3);
+  assert(c.state.chars.ren.fields.likes[0].text === 'tea' && !c.state.chars.bo && c.state.rules.length === 1);
+});
+
 (async () => {
   for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
   console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');

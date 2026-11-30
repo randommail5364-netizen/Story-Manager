@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.3.4
+// @version      4.4.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1189,6 +1189,15 @@
       case 'rule':
         if (by !== 'user') return 'only you set rules';
         return String(c.text || '').trim() ? '' : 'no text';
+      case 'ruleDrop':
+        if (by !== 'user') return 'only you change rules';
+        return s.rules.some((r) => normText(r.text) === normText(c.text)) ? '' : 'no such rule';
+      case 'retext': {
+        if (by !== 'user') return 'only you reword a thread';
+        const t = s.threads[c.thread];
+        if (!t) return 'no such thread';
+        return String(c.text || '').trim() ? '' : 'no text';
+      }
       default:
         return 'unknown change "' + c.op + '"';
     }
@@ -1315,6 +1324,8 @@
         return c.into;
       }
       case 'rule': s.rules.push({ text: String(c.text), at: c.at }); return s.rules.length - 1;
+      case 'ruleDrop': s.rules = s.rules.filter((r) => normText(r.text) !== normText(c.text)); return null;
+      case 'retext': { const t = s.threads[c.thread]; t.text = String(c.text); mark(t); return c.thread; }
       default: throw new Error('unknown change ' + c.op);
     }
   }
@@ -1497,8 +1508,21 @@
   // A rewind: the story goes on from before reply `n` (it was edited or redone, and what came
   // after it is gone). The changes from reply n on are dropped and the state rebuilt locally.
   function rewindState(chat, n) {
-    chat.stateLog = (chat.stateLog || []).filter((c) => c.at < n);
-    chat.state = replayState(chat.stateLog);
+    // The keeper's changes from reply n on go; the user's own edits stay, moved to the last reply
+    // kept, as long as what they are about still exists.
+    const keep = (chat.stateLog || []).filter((c) => c.at < n);
+    const mine = (chat.stateLog || []).filter((c) => c.at >= n && c.by === 'user');
+    const s = replayState(keep);
+    const kept = keep.slice();
+    for (const c0 of mine) {
+      const c = Object.assign({}, c0, { at: Math.max(0, n - 1) });
+      if (changeProblem(s, c, {})) continue;
+      applyChange(s, c);
+      s.seen[c.seenKey || changeKey(c)] = 1;
+      kept.push(c);
+    }
+    chat.stateLog = kept;
+    chat.state = s;
     return chat.state;
   }
   // Undo one keeper request (its run).
@@ -7817,6 +7841,8 @@
 
     // Only the open sub-tab is drawn (a long story has a lot of text); switching tabs keeps edits.
     const showTab = (k) => memTab === k || allMemTabs;
+    // The State tabs' contents, drawn the first time each is opened.
+    const stateBoxes = stateMode(chat) ? { people: el('div'), threads: el('div'), changes: el('div') } : {};
     const editors = [];
     const chapterEds = [];
     const chapterBox = el('div', {}), entryBox = el('div', {}), secretsBox = el('div', {});
@@ -7824,6 +7850,7 @@
     const buildTab = (k) => {
       if (built[k]) return;
       built[k] = true;
+      if (stateBoxes[k]) { stateBoxes[k].replaceChildren(k === 'people' ? stateCharactersView(chat) : k === 'threads' ? stateThreadsView(chat) : stateChangesView(chat)); return; }
       if (k === 'chapters') { chat.chapters.forEach((c, i) => chapterEds.push(chapterEditor(c, i, chat))); chapterBox.replaceChildren(...chapterEds.map((ed) => ed.node)); }
       if (k === 'characters') {
         chat.entries.forEach((e) => editors.push(factsMode(chat) ? factsEntryView(chat, e) : entryEditor(chat, e)));
@@ -7833,6 +7860,7 @@
     };
     if (showTab('chapters')) buildTab('chapters');
     if (showTab('characters')) buildTab('characters');
+    for (const k of ['people', 'threads', 'changes']) if (stateMode(chat) && showTab(k)) buildTab(k);
 
     const save = async (quiet) => {
       const snap = snapshot(chat);
@@ -8097,8 +8125,11 @@
       // Story / Chapters / Characters, so there is less to scroll. All three are
       // built (hidden ones too), so Save still saves everything.
       (() => {
-        if (stateMode(chat) && memTab === 'characters') memTab = 'story';
-        const views = [['story', '📖 Story'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')']].concat(stateMode(chat) ? [] : [['characters', '👥 Characters (' + chat.entries.length + ')']]);
+        const st = chat.state || {};
+        const views = stateMode(chat)
+          ? [['story', '📖 Story'], ['people', '👥 Characters (' + Object.keys(st.chars || {}).length + ')'], ['threads', '🧵 Threads (' + Object.values(st.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status)).length + ')'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['changes', '🕘 Changes']]
+          : [['story', '📖 Story'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['characters', '👥 Characters (' + chat.entries.length + ')']];
+        if (!views.some(([k]) => k === memTab)) memTab = 'story';
         const bar = el('nav', { class: 'subtabs' }, ...views.map(([k, label]) => el('button', { class: memTab === k ? 'on' : '', onclick: (ev) => {
           // Only show/hide (what was typed stays); a tab is drawn the first time it is opened.
           memTab = k;
@@ -8113,6 +8144,7 @@
       pinned,
       ...(stateMode(chat) ? [
         // (Phase 4 brings proper views; for now the state as the story AI reads it.)
+        stateRulesView(chat),
         el('label', {}, '🧭 The story state (as the story AI reads it)'),
         el('textarea', { readonly: true, rows: 18 }, statePinned(chat) || 'Empty so far. It fills in as the story goes on (or tap "Rebuild from whole chat").'),
         el('div', { class: 'hint' }, Object.keys((chat.state || {}).chars || {}).length + ' characters, ' + Object.keys((chat.state || {}).threads || {}).length + ' threads, ' +
@@ -8132,6 +8164,7 @@
         ? 'The story\'s history. The newest chapters are sent in full, older ones by title once they no longer fit.'
         : 'Every ' + chapterSize() + ' AI replies become a chapter of the story\'s history.'),
       chapterBox),
+      ...Object.entries(stateBoxes).map(([k, box]) => el('div', { 'data-memtab': k, style: memTab === k || allMemTabs ? undefined : 'display:none' }, box)),
       stateMode(chat) ? null : el('div', { 'data-memtab': 'characters', style: memTab === 'characters' || allMemTabs ? undefined : 'display:none' },
       secretsBox,
       el('label', {}, '👥 Entries (' + chat.entries.length + ')'),
@@ -8314,6 +8347,158 @@
         ' · replies without a moment: ' + chat.log.filter((e) => !(e.records || []).some((r) => r.k === 'moment')).length;
     }
     return (bad.length ? '⚠ ' + bad.join(', ') : 'OK') + facts + moments;
+  }
+
+  // ---------------------------------------------------------------------------
+  // The story state in the panel: characters, threads, changes, rules — each line can be
+  // corrected, locked or removed by hand. Every hand edit is a change of its own ("your edit"),
+  // kept in the history, shown in Changes and undoable there.
+  // ---------------------------------------------------------------------------
+  const STATE_LABEL = { basics: 'Basics', appearance: 'Appearance', personality: 'Personality', values: 'Values', motivations: 'Motivations', fears: 'Fears & insecurities', conflicts: 'Inner conflicts', style: 'How they talk & show affection', patterns: 'Usual reactions', skills: 'Skills', likes: 'Likes', dislikes: 'Dislikes', boundaries: 'Boundaries', backstory: 'Backstory', development: 'How they have changed', where: 'Where', doing: 'Doing', feeling: 'Feeling', wants: 'Wants now' };
+  const VIEW_LABEL = { feelings: 'feels', trust: 'trust', thinks: 'sees it as', intends: 'intends' };
+  async function userEdit(chat, change, done) {
+    if (busy[chat.id]) { toast('The story is being updated right now — try again in a moment'); return false; }
+    const at = chat.log.length;
+    const r = applyChanges(chat.state, [Object.assign({ by: 'user', at, type: 'event', certainty: 'explicit' }, change)], { maxAt: at, run: 'user-' + Date.now().toString(36) });
+    if (r.rejected.length) { toast('Not changed: ' + r.rejected[0][1], true); return false; }
+    if (!r.accepted.length) { toast('Nothing changed.'); return false; }
+    chat.state = r.state;
+    chat.stateLog = (chat.stateLog || []).concat(r.log);
+    await saveChat(chat);
+    renderPanel(true);
+    toast(done || 'Saved. The pinned message updates in a few seconds.');
+    return true;
+  }
+  const ask = (q, v) => { const t = prompt(q, v == null ? '' : v); return t == null ? null : t.trim(); };
+  const lockMark = (x) => (x && x.by === 'user' ? (x.mode === 'locked' ? ' 🔒' : ' ✎') : '');
+  const tiny = (label, title, fn) => el('button', { class: 'btn', title, style: 'padding:2px 8px;margin:0 2px;font-size:12px', onclick: fn }, label);
+
+  function stateRulesView(chat) {
+    const s = chat.state;
+    return el('div', {},
+      el('label', {}, '📏 Rules the story must follow (yours; the keeper never changes them)'),
+      ...s.rules.map((r) => el('div', { class: 'row' }, el('span', {}, '• ' + r.text + ' '), tiny('✕', 'Remove this rule', () => confirm('Remove this rule?\n\n' + r.text) && userEdit(chat, { op: 'ruleDrop', text: r.text })))),
+      el('div', { class: 'btns' }, tiny('+ Add a rule', 'A permanent rule for the story', () => { const t = ask('A rule the story must always follow (for example: "Nobody dies"):'); if (t) userEdit(chat, { op: 'rule', text: t }); })));
+  }
+
+  function stateCharactersView(chat) {
+    const s = chat.state;
+    const name = (id) => (s.chars[id] ? s.chars[id].name : s.groups[id] ? s.groups[id].name : id);
+    const chars = Object.values(s.chars).sort((a, b) => (a.kind === 'person' ? 0 : 1) - (b.kind === 'person' ? 0 : 1) || a.name.localeCompare(b.name));
+    if (!chars.length) return el('div', { class: 'hint' }, 'No characters yet. They are added as the story mentions them.');
+    return el('div', {}, ...chars.map((c) => {
+      const live = (f) => (c.fields[f] || []).filter((i) => !i.retired);
+      const n = Object.keys(STATE_LABEL).reduce((k, f) => k + live(f).length, 0);
+      const body = () => {
+        const L = [];
+        const portrait = (chat.statePortraits || {})[c.id];
+        if (portrait) L.push(el('div', { class: 'hint' }, 'Who they are now (written from the lines below): ' + portrait.text));
+        for (const f of Object.keys(STATE_LABEL)) for (const i of live(f)) {
+          const unconfirmed = TRAIT_FIELDS.has(f) && !established(i);
+          L.push(el('div', { class: 'row' }, el('span', {}, STATE_LABEL[f] + ': ' + i.text + (unconfirmed ? ' (inferred once, not sent yet)' : '') + lockMark(i) + ' '),
+            tiny('✎', 'Correct this', () => { const t = ask('Correct (' + STATE_LABEL[f] + '):', i.text); if (t && t !== i.text) userEdit(chat, SINGLE_FIELDS.has(f) ? { op: 'set', char: c.id, field: f, text: t } : { op: 'note', char: c.id, field: f, item: i.id, text: t }); }),
+            tiny(i.mode === 'locked' && i.by === 'user' ? '🔓' : '🔒', 'Lock: the keeper can never change it', () => userEdit(chat, Object.assign(SINGLE_FIELDS.has(f) ? { op: 'set', char: c.id, field: f, text: i.text } : { op: 'note', char: c.id, field: f, item: i.id, text: i.text }, { mode: i.mode === 'locked' && i.by === 'user' ? 'correction' : 'locked' }))),
+            tiny('✕', 'No longer true', () => confirm('Remove this?\n\n' + i.text) && userEdit(chat, { op: 'drop', char: c.id, field: f, item: i.id }))));
+        }
+        for (const [o, v] of Object.entries(c.views)) for (const [p, x] of Object.entries(v)) {
+          L.push(el('div', { class: 'row' }, el('span', {}, 'Towards ' + name(o) + ' — ' + VIEW_LABEL[p] + ': ' + x.text + lockMark(x) + ' '),
+            tiny('✎', 'Correct this', () => { const t = ask('Correct (' + c.name + ' towards ' + name(o) + ', ' + VIEW_LABEL[p] + '):', x.text); if (t && t !== x.text) userEdit(chat, { op: 'view', from: c.id, to: o, part: p, text: t }); }),
+            tiny(x.mode === 'locked' && x.by === 'user' ? '🔓' : '🔒', 'Lock: the keeper can never change it', () => userEdit(chat, { op: 'view', from: c.id, to: o, part: p, text: x.text, mode: x.mode === 'locked' && x.by === 'user' ? 'correction' : 'locked' }))));
+        }
+        L.push(el('div', { class: 'btns' },
+          tiny('+ Add', 'Add something about ' + c.name, () => {
+            const f = ask('Add to which? ' + Object.keys(STATE_LABEL).join(', '));
+            if (!f) return;
+            const field = syn('field', f);
+            if (!CHAR_FIELDS.has(field)) { toast('Unknown: ' + f, true); return; }
+            const t = ask(STATE_LABEL[field] + ' of ' + c.name + ':');
+            if (t) userEdit(chat, { op: SINGLE_FIELDS.has(field) ? 'set' : 'note', char: c.id, field, text: t });
+          }),
+          tiny('✎ Name', 'Rename', () => { const t = ask('New name for ' + c.name + ' (the old one is kept as a nickname):', c.name); if (t && t !== c.name) userEdit(chat, { op: 'rename', char: c.id, name: t }); }),
+          tiny('Merge into…', 'The same person under another name', () => { const t = ask('Merge ' + c.name + ' into which character? (their name)'); if (t) userEdit(chat, { op: 'merge', kind: 'char', from: c.id, into: t }); })));
+        return L;
+      };
+      const d = el('details', { class: 'entrybox' }, el('summary', {}, c.name + (c.aliases.length ? ' (' + c.aliases.join(', ') + ')' : '') + (c.kind !== 'person' ? ' — ' + c.kind : '') + ' · ' + n));
+      // (Drawn when opened: a long story has many characters.)
+      d.addEventListener('toggle', () => { if (d.open && d.children.length === 1) d.append(...body()); });
+      return d;
+    }));
+  }
+
+  function stateThreadsView(chat) {
+    const s = chat.state;
+    const now = chat.log.length;
+    const name = (id) => (s.chars[id] ? s.chars[id].name : id);
+    const groups = { active: [], waiting: [], dormant: [], closed: [] };
+    for (const t of Object.values(s.threads)) { const st = threadStatus(t, now); (groups[CLOSED_STATUS.has(st) ? 'closed' : st] || groups.active).push(t); }
+    const line = (t) => {
+      const closed = CLOSED_STATUS.has(t.status);
+      return el('div', { class: 'row' }, el('span', {}, t.owners.map(name).join(', ') + ' (' + t.kind + (t.level === 'major' ? ', major' : '') + (closed ? ', ' + t.status + ' in reply ' + t.closedAt : '') + '): ' + t.text +
+          (t.steps.length && !closed ? ' — so far: ' + t.steps[t.steps.length - 1].text : '') + (closed && t.how ? ' — ' + t.how : '') + lockMark(t) + ' '),
+        ...(closed ? [tiny('↺', 'Open again', () => userEdit(chat, { op: 'status', thread: t.id, status: 'active' }))] : [
+          tiny('✓', 'Done', () => { const how = ask('How was it done? (optional)'); if (how !== null) userEdit(chat, { op: 'status', thread: t.id, status: 'done', how }); }),
+          tiny('✗', 'Cancelled or failed', () => { const how = ask('Cancelled — why? (optional; start with "failed:" if it failed)'); if (how !== null) userEdit(chat, { op: 'status', thread: t.id, status: /^failed:/i.test(how) ? 'failed' : 'cancelled', how: how.replace(/^failed:\s*/i, '') }); })]),
+        tiny('✎', 'Reword', () => { const x = ask('Reword this thread:', t.text); if (x && x !== t.text) userEdit(chat, { op: 'retext', thread: t.id, text: x }); }),
+        tiny(t.mode === 'locked' && t.by === 'user' ? '🔓' : '🔒', 'Lock: the keeper can never change it', () => userEdit(chat, { op: 'retext', thread: t.id, text: t.text, mode: t.mode === 'locked' && t.by === 'user' ? 'correction' : 'locked' })));
+    };
+    const part = (k, title) => groups[k].length ? el('div', {}, el('label', {}, title + ' (' + groups[k].length + ')'), ...groups[k].sort((a, b) => (b.closedAt || b.openedAt) - (a.closedAt || a.openedAt)).map(line)) : null;
+    return el('div', {},
+      Object.values(s.threads).length ? null : el('div', { class: 'hint' }, 'No threads yet: goals, promises, appointments and mysteries appear here as the story makes them.'),
+      part('active', '▶ Open'), part('waiting', '⏸ Waiting'), part('dormant', '💤 Dormant (not mentioned for a while; still open)'),
+      groups.closed.length ? el('details', { class: 'entrybox' }, el('summary', {}, '✓ Closed (' + groups.closed.length + ')'), ...groups.closed.sort((a, b) => b.closedAt - a.closedAt).map(line)) : null);
+  }
+
+  // One change in words, for the Changes tab.
+  function describeChange(s, c) {
+    const nm = (id) => (s.chars[id] ? s.chars[id].name : s.groups[id] ? s.groups[id].name : id);
+    const t = (x) => String(x || '').slice(0, 140);
+    switch (c.op) {
+      case 'addChar': return 'new: ' + c.name;
+      case 'set': case 'note': return nm(c.char) + ' — ' + (STATE_LABEL[c.field] || c.field) + ': ' + t(c.text || c.item);
+      case 'drop': return nm(c.char) + ' — ' + (STATE_LABEL[c.field] || c.field) + ' no longer true';
+      case 'view': return nm(c.from) + ' towards ' + nm(c.to) + ' (' + c.part + '): ' + t(c.text);
+      case 'bond': return nm(c.a) + ' & ' + nm(c.b) + ' (' + c.part + '): ' + t(c.text);
+      case 'addThread': return 'new thread: ' + t(c.text);
+      case 'step': return 'progress (' + c.thread + '): ' + t(c.text);
+      case 'status': return c.thread + ' → ' + c.status + (c.how ? ': ' + t(c.how) : '');
+      case 'retext': return c.thread + ' reworded: ' + t(c.text);
+      case 'addSecret': return 'new secret: ' + t(c.text);
+      case 'knows': return nm(c.who) + ' ' + (c.kind || 'knows') + ' [' + c.secret + ']';
+      case 'moment': return 'moment: ' + t(c.text);
+      case 'momentAfter': return 'moment ' + c.moment + ' (' + c.part + '): ' + t(c.text);
+      case 'world': return 'world — ' + c.key + ': ' + t(c.text);
+      case 'merge': return 'merged ' + c.from + ' into ' + c.into;
+      case 'rule': return 'rule: ' + t(c.text);
+      case 'ruleDrop': return 'rule removed: ' + t(c.text);
+      default: return c.op + ' ' + t(c.text || c.name || '');
+    }
+  }
+  function stateChangesView(chat) {
+    const log = chat.stateLog || [];
+    const runs = [];
+    for (const c of log) { let r = runs.find((x) => x.run === c.run); if (!r) { r = { run: c.run, changes: [] }; runs.push(r); } r.changes.push(c); }
+    if (!runs.length) return el('div', { class: 'hint' }, 'No changes yet.');
+    const lastRead = [...runs].reverse().find((r) => chat.log.some((e) => e.run === r.run));
+    return el('div', {}, el('div', { class: 'hint' }, 'Newest first. Undo takes a run\'s changes out (the rest stays); undoing the newest read also reads its replies again at the next update.'),
+      ...runs.slice().reverse().map((r) => {
+        const replies = chat.log.filter((e) => e.run === r.run);
+        const ats = r.changes.map((c) => c.at);
+        const what = /^user-/.test(r.run) ? 'Your edit' : replies.length ? 'Read ' + (replies.length === 1 ? 'reply ' + replies[0].at : 'replies ' + replies[0].at + '–' + replies[replies.length - 1].at) : 'Review (replies up to ' + Math.max(...ats) + ')';
+        const d = el('details', { class: 'entrybox' }, el('summary', {}, what + ' · ' + r.changes.length + ' change' + (r.changes.length === 1 ? '' : 's')));
+        d.addEventListener('toggle', () => {
+          if (!d.open || d.children.length > 1) return;
+          d.append(...r.changes.map((c) => el('div', { class: 'hint' }, '• ' + describeChange(chat.state, c))),
+            el('div', { class: 'btns' }, tiny('Undo', 'Take these changes out', async () => {
+              if (busy[chat.id]) { toast('The story is being updated right now — try again in a moment'); return; }
+              const reread = r === lastRead && replies.length && replies.every((e) => e.at > chat.log.length - replies.length);
+              if (!confirm('Undo ' + what.toLowerCase() + ' (' + r.changes.length + ' changes)?' + (reread ? ' Its replies are read again at the next update.' : ''))) return;
+              undoRun(chat, r.run);
+              if (reread) { const gone = new Set(replies.map((e) => e.id)); chat.log = chat.log.filter((e) => !gone.has(e.id)); chat.processedIds = chat.processedIds.filter((x) => !gone.has(x)); }
+              await saveChat(chat); renderPanel(true); toast('Undone.');
+            })));
+        });
+        return d;
+      }));
   }
 
   // A story from the old version: waiting for its rebuild.

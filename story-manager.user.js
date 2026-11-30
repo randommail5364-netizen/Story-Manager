@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.2.4
+// @version      4.3.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1666,17 +1666,35 @@
   }
 
   // One request: the state and some replies in; summaries and changes out, checked and applied.
+  const repliesText = (items) => items.map((it) => (it.prompt ? '[R' + it.at + ' — the user wrote before it]\n' + it.prompt + '\n\n' : '') + '[R' + it.at + ']\n' + it.text).join('\n\n');
   async function readIntoState(chat, items, slot = 0) {
     const first = items[0].at, last = items[items.length - 1].at;
-    const text = items.map((it) => (it.prompt ? '[R' + it.at + ' — the user wrote before it]\n' + it.prompt + '\n\n' : '') + '[R' + it.at + ']\n' + it.text).join('\n\n');
-    const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nNEW REPLIES (' + (first === last ? 'R' + first : 'R' + first + '–R' + last) + '):\n<<<\n' + text + '\n>>>\n\nAnswer with the JSON now.';
+    const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nNEW REPLIES (' + (first === last ? 'R' + first : 'R' + first + '–R' + last) + '):\n<<<\n' + repliesText(items) + '\n>>>\n\nAnswer with the JSON now.';
+    const { r, ans, run } = await askChanges(chat, stateSystem(), user, items, slot);
+    for (const it of items) {
+      const note = ans.notes.find((x) => Number(x.reply) === it.at);
+      chat.log.push({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run });
+    }
+    reportChanges(chat, first === last ? 'reply ' + first : 'replies ' + first + '–' + last, r);
+    return r;
+  }
+  function reportChanges(chat, what, r) {
+    chat.stateReport = { at: Date.now(), replies: what, applied: r.accepted.length, repeated: r.repeated.length,
+      rejected: r.rejected.slice(0, 40).map(([c, why]) => [JSON.stringify(c).slice(0, 300), why]) };
+    // Every refused change, for checking what the keeper gets wrong (the newest 1,000; not part of the memory).
+    chat.stateRefused = (chat.stateRefused || []).concat(r.rejected.map(([c, why]) => ({ why, change: c, during: what }))).slice(-1000);
+  }
+  // One keeper request for changes about the given replies: asked (the strict format with DeepSeek),
+  // read, checked and applied to the state. Returns { r, ans, run }.
+  async function askChanges(chat, system, user, items, slot = 0) {
+    const last = items[items.length - 1].at;
     let ans, err;
     for (let attempt = 0; attempt < 2; attempt++) {
       const strict = useStrict();
       const again = attempt ? '\n\n(Your last answer could not be read: ' + err + '.' + (strict ? ')' : ' Answer with valid JSON only.)') : '';
       let out;
       try {
-        out = await callLLM(stateSystem() + (strict ? STRICT_NOTE : ''), user + again, slot, strict ? { tool: strictTool() } : { json: true });
+        out = await callLLM(system + (strict ? STRICT_NOTE : ''), user + again, slot, strict ? { tool: strictTool() } : { json: true });
       } catch (e) {
         // The strict format refused (an old or other API): plain JSON from now on.
         if (strict && /HTTP (400|404|422)\b/.test(String(e.message || e)) && !e.stopped) { strictBroken = true; attempt--; err = 'strict format not available'; continue; }
@@ -1704,18 +1722,81 @@
     const changes = ans.changes.map((c) => Object.assign({}, c, { at: findAt(c), by: 'keeper' }));
     const r = applyChanges(chat.state, changes, { maxAt: last, run, replyText: (at) => { const it = byAt.get(at); return it ? (it.prompt || '') + '\n' + it.text : ''; } });
     if (r.failed) throw new Error(r.rejected[0] ? r.rejected[0][1] : 'the changes could not be applied');
-    // Changes about replies before this request (the keeper misnumbered) are refused.
     chat.state = r.state;
     chat.stateLog = (chat.stateLog || []).concat(r.log);
-    for (const it of items) {
-      const note = ans.notes.find((x) => Number(x.reply) === it.at);
-      chat.log.push({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run });
-    }
-    chat.stateReport = { at: Date.now(), replies: first === last ? 'reply ' + first : 'replies ' + first + '–' + last, applied: r.accepted.length, repeated: r.repeated.length,
-      rejected: r.rejected.slice(0, 40).map(([c, why]) => [JSON.stringify(c).slice(0, 300), why]) };
-    // Every refused change, for checking what the keeper gets wrong (the newest 1,000; not part of the memory).
-    chat.stateRefused = (chat.stateRefused || []).concat(r.rejected.map(([c, why]) => ({ why, change: c }))).slice(-1000);
+    return { r, ans, run };
+  }
+
+  // The review: every REVIEW_EVERY replies, the keeper re-reads those replies (the original text)
+  // against the whole state and fixes it: adds what was missed, merges duplicates, updates what
+  // is out of date, makes long-quiet threads waiting. Closing still needs a quote from those replies.
+  const REVIEW_EVERY = 25;
+  function reviewSystem() {
+    return stateSystem() + '\n\n' + [
+      'THIS REQUEST IS A REVIEW, not new replies. You get the whole state, the story so far by chapter, and the original text of the replies since the last review.',
+      'Compare the state with those replies and fix it:',
+      '- Add what the state is missing from these replies: people, lasting traits the story shows, relationships (each side), threads, secrets and who knows them, important moments.',
+      '- Merge entries that are the same person, group or thread (written differently, or a duplicate).',
+      '- Update or drop what these replies show is no longer true (where people are, feelings, likes, relationships).',
+      '- Close a thread only if these replies show it was done, failed or cancelled (with a quote). A thread nobody mentions stays open.',
+      '- Fix a wrong owner, a wrong group description, or text written as an id.',
+      'Every change\'s "at" is the reply (from these) that shows it. Only changes; "notes" stays empty. If nothing needs fixing, answer with no changes.',
+    ].join('\n');
+  }
+  async function reviewState(chat, raw, upto) {
+    const from = Math.max(1, upto - REVIEW_EVERY + 1);
+    const items = chat.log.filter((e) => e.at >= from && e.at <= upto).map((e) => {
+      const t = raw.get(e.id);
+      return { id: e.id, at: e.at, text: t || '(only a note is at hand) ' + e.text, prompt: '' };
+    });
+    if (!items.length) return null;
+    const story = chat.chapters.map((c, i) => 'Chapter ' + (i + 1) + ': ' + c.title + '\n' + cleanChapterText(c.short || c.text)).join('\n\n');
+    const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\n' + (story ? 'THE STORY SO FAR, BY CHAPTER:\n<<<\n' + story + '\n>>>\n\n' : '') +
+      'THE REPLIES TO REVIEW (R' + items[0].at + '–R' + upto + '):\n<<<\n' + repliesText(items) + '\n>>>\n\nReview the state against them now.';
+    const { r } = await askChanges(chat, reviewSystem(), user, items);
+    reportChanges(chat, 'review of replies ' + items[0].at + '–' + upto, r);
+    chat.reviewAt = upto;
     return r;
+  }
+
+  // Portraits: who a main character is NOW, in a few sentences, written from the state (not a
+  // second source of truth: written again when the character has changed a lot). Main characters:
+  // the cast's main ones and anyone the story keeps coming back to.
+  const PORTRAIT_CHANGES = 20;
+  function stateMainChars(chat) {
+    const s = chat.state;
+    const count = {};
+    for (const c of chat.stateLog || []) for (const k of ['char', 'from', 'to', 'a', 'b', 'who', 'owner']) if (typeof c[k] === 'string' && s.chars[c[k]]) count[c[k]] = (count[c[k]] || 0) + 1;
+    const cast = new Set(((chat.setupCast && chat.setupCast.cast) || []).filter((c) => c.main).map((c) => slug(c.name)));
+    return Object.values(s.chars).filter((c) => c.kind === 'person' && (cast.has(c.id) || (count[c.id] || 0) >= PORTRAIT_CHANGES)).map((c) => [c, count[c.id] || 0]);
+  }
+  function portraitInput(chat, c) {
+    const s = chat.state;
+    const name = (id) => (s.chars[id] ? s.chars[id].name : id);
+    const L = ['CHARACTER: ' + c.name];
+    for (const [f, items] of Object.entries(c.fields)) { const v = items.filter((i) => !i.retired); if (v.length) L.push(f + ': ' + v.map((i) => i.text).join('; ')); }
+    for (const [o, v] of Object.entries(c.views)) L.push('towards ' + name(o) + ': ' + Object.entries(v).map(([p, x]) => p + ': ' + x.text).join('; '));
+    for (const x of Object.values(s.chars)) if (x.views[c.id]) L.push(name(x.id) + ' towards them: ' + Object.entries(x.views[c.id]).map(([p, v]) => p + ': ' + v.text).join('; '));
+    for (const m of s.moments.filter((m) => m.who.includes(c.id))) L.push('moment (reply ' + m.at + '): ' + m.text + (m.impact ? '; impact: ' + m.impact : '') + (m.lingering ? '; still: ' + m.lingering : ''));
+    return L.join('\n');
+  }
+  async function writeStatePortraits(chat, job) {
+    chat.statePortraits = chat.statePortraits || {};
+    for (const [c, n] of stateMainChars(chat)) {
+      const p = chat.statePortraits[c.id];
+      if (p && !(n >= p.changes * 1.25 && n - p.changes >= 10)) continue;
+      checkStop();
+      const text = await job('portrait', 'Wrote the portrait of ' + c.name, async () => {
+        const out = cleanOutput(await callLLM(updateSystem(), 'EVERYTHING KNOWN ABOUT ' + c.name.toUpperCase() + ' NOW:\n<<<\n' + portraitInput(chat, c) + '\n>>>\n\n' +
+          'JOB: PORTRAIT. Write who ' + c.name + ' is NOW, in 4 to 8 plain sentences of prose: their personality and how they have changed, what they want and fear, how they act and talk, and where they stand with the people closest to them. Use only what is given; never invent. No headings, no lists. Output only the portrait.'));
+        checkStop();
+        const t = out.replace(/^\s*[#*=].*$/gm, '').replace(/\s+/g, ' ').trim();
+        if (t.length < 120) throw new Error('the memory keeper did not write a usable portrait of ' + c.name);
+        return t;
+      });
+      chat.statePortraits[c.id] = { text, changes: n, at: chat.log.length };
+      await saveChat(chat);
+    }
   }
 
   // The replies of a chat with their numbers (the bot's greeting is not one) and the user message before each.
@@ -1743,7 +1824,7 @@
     const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
     if (force) {
-      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = [];
+      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.statePortraits = {};
     }
     const done = new Set(chat.log.map((e) => e.id));
     const todo = replies.filter((r) => !done.has(r.id));
@@ -1783,10 +1864,17 @@
         renderPanel();
         moreChapters();
         if (chapterError) throw chapterError;
+        // The review, every REVIEW_EVERY replies (after a rebuild's chunks too).
+        while (chat.log.length - (chat.reviewAt || 0) >= REVIEW_EVERY) {
+          const upto = (chat.reviewAt || 0) + REVIEW_EVERY;
+          await job('check', 'Reviewed the story state against replies ' + (upto - REVIEW_EVERY + 1) + '–' + upto, async () => { const r = await reviewState(chat, raw, upto); return r && r.accepted.length; });
+          await saveChat(chat);
+        }
       }
       moreChapters();
       await chapters;
       if (chapterError) throw chapterError;
+      try { await writeStatePortraits(chat, job); } catch (e) { if (e.stopped) throw e; } // (a failed portrait does not stop the update)
       await shortenChapters(chat, job);
       await saveChat(chat);
       await refreshMemoryMessage(chat);
@@ -1832,6 +1920,9 @@
   // its history, with no keeper request; the new replies are read as they come.
   function rewindToReply(chat, n) {
     rewindState(chat, n);
+    if ((chat.reviewAt || 0) >= n) chat.reviewAt = Math.max(0, Math.floor((n - 1) / REVIEW_EVERY) * REVIEW_EVERY);
+    // Portraits written from replies that are gone are written again later.
+    for (const [id, p] of Object.entries(chat.statePortraits || {})) if ((p.at || 0) >= n) delete chat.statePortraits[id];
     const gone = new Set(chat.log.filter((e) => e.at >= n).map((e) => e.id));
     chat.log = chat.log.filter((e) => e.at < n);
     chat.processedIds = chat.processedIds.filter((x) => !gone.has(x));
@@ -1882,6 +1973,8 @@
     if (chars.length) {
       out.push('## Characters\n' + chars.map((c) => {
         const L = ['### ' + c.name + (c.aliases.length ? ' (' + c.aliases.join(', ') + ')' : '')];
+        const portrait = (chat.statePortraits || {})[c.id];
+        if (portrait) L.push('Who they are now: ' + portrait.text);
         for (const f of Object.keys(LABEL)) {
           const v = live(c.fields[f]).filter((i) => !TRAIT_FIELDS.has(f) || established(i));
           if (v.length) L.push('- ' + LABEL[f] + ': ' + v.map((i) => i.text).join('; '));
@@ -1904,6 +1997,17 @@
       [['impact', 'it left'], ['consequence', 'since then'], ['resolution', 'resolved'], ['lingering', 'still']].filter(([k]) => m[k]).map(([k, w]) => '; ' + w + ': ' + m[k]).join('')).join('\n'));
     if (chat.chapters.length) out.push('## History, chapter by chapter\n' + chaptersText(chat, Infinity));
     return out.join('\n\n');
+  }
+  // How big things are (for watching growth; nothing is cut by them). Tokens ≈ characters / 3.5.
+  const KEEPER_CONTEXT_TOKENS = 128000;
+  function stateSizes(chat) {
+    const tok = (n) => Math.round(n / 3.5).toLocaleString();
+    const pinned = (statePinned(chat) || '').length;
+    const view = stateView(chat).length;
+    const n = chat.log.length || 1;
+    return 'pinned message ' + pinned.toLocaleString() + ' characters (about ' + tok(pinned) + ' tokens) · keeper\'s view of the state ' + tok(view) + ' tokens (' +
+      Math.round(view / 3.5 / KEEPER_CONTEXT_TOKENS * 100) + '% of its context before any replies) · growth about ' + Math.round(pinned / n * 100).toLocaleString() + ' characters per 100 replies · ' +
+      (chat.stateLog || []).length + ' changes, ' + Object.keys(chat.statePortraits || {}).length + ' portraits, last review after reply ' + (chat.reviewAt || 0);
   }
   function buildStatePlan(chat) {
     if (chat.awaitingRebuild) return null;
@@ -8427,7 +8531,8 @@
       (chat && stateMode(chat) ? 'Story state: ' + (chat.awaitingRebuild ? 'waiting for "Rebuild from whole chat" (made by the old version) · ' : '') + Object.keys(chat.state.chars).length + ' characters, ' +
         Object.keys(chat.state.threads).length + ' threads, ' + Object.keys(chat.state.secrets).length + ' secrets, ' + chat.state.moments.length + ' moments, ' + (chat.stateLog || []).length + ' changes · ' +
         (busy[chat.id] ? 'updating now: ' + ((progress[chat.id] || {}).step || '') + ' (' + ((progress[chat.id] || {}).done || 0) + ' of ' + ((progress[chat.id] || {}).total || '?') + ' steps)' : 'not updating') +
-        (chat.stateReport ? ' · last update (' + chat.stateReport.replies + '): ' + chat.stateReport.applied + ' applied, ' + chat.stateReport.rejected.length + ' refused' : '') + '\n' : '') +
+        (chat.stateReport ? ' · last update (' + chat.stateReport.replies + '): ' + chat.stateReport.applied + ' applied, ' + chat.stateReport.rejected.length + ' refused' : '') + '\n' +
+        'Sizes: ' + stateSizes(chat) + '\n' : '') +
       'Memory health: ' + (chat ? memoryHealth(chat) : 'no chat') + '\n' +
       (chat && factsMode(chat) ? 'Fact quality: ' + factQualityText(chat) + '\n' : '') +
       (chat && factsMode(chat) ? sortingText(chat) : '') +
@@ -8602,6 +8707,7 @@
       entries: (chat.entries || []).map((e) => ({ name: e.name, kind: e.kind, aliases: e.aliases || [], text: e.text, pinText: e.pinText || '', miniText: e.miniText || '' })),
       pinnedMessage: pinned,
       state: chat.state || null, stateLog: chat.stateLog || [], stateReport: chat.stateReport || null, stateRefused: chat.stateRefused || [],
+      statePortraits: chat.statePortraits || {}, reviewAt: chat.reviewAt || 0,
     };
   }
   function exportForTesting() {

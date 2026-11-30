@@ -314,13 +314,14 @@ test('naming a new trait (its ID and text) adds it', () => {
 // ---- Phase 2: reading replies into the state (with a fake keeper), rewinds, the pinned message ----
 const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---------------------------------------------------------------------------\n  // Memory injection'));
 const pipe = new Function('stub', core + `
-  const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel } = stub;
+  const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
   const makeChapter = (...a) => stub.makeChapter(...a);
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
+  cleanChapterText: (x) => x, cleanOutput: (x) => x, updateSystem: () => 'system',
   replyRange: () => 'replies', saveChat: async () => {}, renderPanel: () => {}, chaptersMade: [],
   makeChapter: async (chat, items, at, notes, slot) => { stub.chaptersMade.push({ items, slot }); return { title: 't', text: items.map((i) => i.text).join(' | '), ids: items.map((i) => i.id) }; },
   answers: [], asked: [], callLLM: async (system, user) => { stub.asked.push(user); return stub.answers.shift(); },
@@ -512,6 +513,53 @@ test2('a secret can start out known by the others who were there', async () => {
   await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
   assert.deepStrictEqual(Object.keys(chat.state.secrets.study.knows).sort(), ['ana', 'bo', 'cy']);
   assert(/Knows: Ana, Bo, Cy/.test(P.statePinned(chat)));
+});
+
+test2('the review re-reads the original replies against the whole state: adds what was missed and merges duplicates; closes still need a quote', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'rose', name: 'Rose', at: 1 }, { op: 'addChar', id: 'rose-2', name: 'Rosie', at: 2 },
+    { op: 'addThread', id: 'ride', owners: ['rose'], kind: 'promise', text: 'a bike ride', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'Rose wanted a ride.' }, { id: 'a2', at: 2, text: 'Rosie waved.' }]);
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'merge', kind: 'char', from: 'rose-2', into: 'rose', at: 2 },
+    { op: 'note', char: 'rose', field: 'likes', text: 'motorbikes', at: 1, certainty: 'explicit' },
+    { op: 'status', thread: 'ride', status: 'done', at: 2, quote: 'never happened in the text' }] }));
+  const raw = new Map([['a1', 'Rose wanted a ride; she loves motorbikes.'], ['a2', 'Rosie waved.']]);
+  const asked = stub.asked.length;
+  const r = await P.reviewState(chat, raw, 2);
+  assert(/THE REPLIES TO REVIEW \(R1–R2\)[\s\S]*she loves motorbikes/.test(stub.asked[asked]), 'the review reads the original text');
+  assert.strictEqual(r.accepted.length, 2, JSON.stringify(r.rejected));
+  assert(!chat.state.chars['rose-2'] && chat.state.chars.rose.aliases.includes('Rosie'));
+  assert.strictEqual(chat.state.threads.ride.status, 'active');
+  assert.strictEqual(chat.reviewAt, 2);
+  assert.strictEqual(chat.log.length, 2, 'a review adds no replies');
+});
+
+test2('portraits for the main characters, written from the state and written again only after real change', async () => {
+  const chat = newStory();
+  chat.setupCast = { cast: [{ name: 'Ren', main: true }, { name: 'Bo', main: false }] };
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'addChar', id: 'bo', name: 'Bo', at: 1 },
+    { op: 'note', char: 'ren', field: 'personality', text: 'stubborn but kind', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  assert.deepStrictEqual(P.stateMainChars(chat).map(([c]) => c.id), ['ren']);
+  const portrait = 'Ren is stubborn but kind, slow to trust and quick to defend the people he loves; he speaks plainly and keeps his promises, even when they cost him.';
+  stub.answers.push(portrait);
+  const job = async (k, l, fn) => fn();
+  await P.writeStatePortraits(chat, job);
+  assert(/stubborn but kind/.test(stub.asked[stub.asked.length - 1]));
+  assert.strictEqual(chat.statePortraits.ren.text, portrait);
+  const calls = stub.asked.length;
+  await P.writeStatePortraits(chat, job);
+  assert.strictEqual(stub.asked.length, calls, 'not written again without real change');
+  assert(/### Ren\nWho they are now: Ren is stubborn/.test(P.statePinned(chat)));
+});
+
+test2('size diagnostics: pinned message, the keeper\'s view, growth (measured only, nothing cut)', () => {
+  const chat = newStory();
+  const t = P.stateSizes(chat);
+  assert(/pinned message \d+ characters/.test(t) && /% of its context/.test(t) && /per 100 replies/.test(t), t);
 });
 
 (async () => {

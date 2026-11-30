@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.3.1
+// @version      4.3.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1801,17 +1801,22 @@
     chat.statePortraits = chat.statePortraits || {};
     for (const [c, n] of stateMainChars(chat)) {
       const p = chat.statePortraits[c.id];
-      if (p && !(n >= p.changes * 1.25 && n - p.changes >= 10)) continue;
+      const must = (chat.pinned || '').trim();
+      if (p && p.must === must && !(n >= p.changes * 1.25 && n - p.changes >= 10)) continue;
       checkStop();
       const text = await job('portrait', 'Wrote the portrait of ' + c.name, async () => {
-        const out = cleanOutput(await callLLM(updateSystem(), 'EVERYTHING KNOWN ABOUT ' + c.name.toUpperCase() + ' NOW:\n<<<\n' + portraitInput(chat, c) + '\n>>>\n\n' +
+        // The user's own instructions for the story (Must remember) come first: a portrait never
+        // describes what they asked to drop.
+        const must = (chat.pinned || '').trim();
+        const out = cleanOutput(await callLLM(updateSystem(), (must ? 'THE USER\'S INSTRUCTIONS FOR THE STORY (follow them; do not describe habits, words or styles they ask to drop):\n<<<\n' + must + '\n>>>\n\n' : '') +
+          'EVERYTHING KNOWN ABOUT ' + c.name.toUpperCase() + ' NOW:\n<<<\n' + portraitInput(chat, c) + '\n>>>\n\n' +
           'JOB: PORTRAIT. Write who ' + c.name + ' is NOW, in 4 to 8 plain sentences of prose: their personality and how they have changed, what they want and fear, how they act and talk, and where they stand with the people closest to them. Use only what is given; never invent. No headings, no lists. Output only the portrait.'));
         checkStop();
         const t = out.replace(/^\s*[#*=].*$/gm, '').replace(/\s+/g, ' ').trim();
         if (t.length < 120) throw new Error('the memory keeper did not write a usable portrait of ' + c.name);
         return t;
       });
-      chat.statePortraits[c.id] = { text, changes: n, at: chat.log.length };
+      chat.statePortraits[c.id] = { text, changes: n, at: chat.log.length, must: (chat.pinned || '').trim() };
       await saveChat(chat);
     }
   }

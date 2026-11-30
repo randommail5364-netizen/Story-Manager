@@ -575,6 +575,21 @@ test2('portraits for the main characters, written from the state and written aga
   assert(/### Ren\nWho they are now: Ren is stubborn/.test(P.statePinned(chat)));
 });
 
+test2('portraits follow the user\'s Must remember, and are written again when it changes', async () => {
+  const chat = newStory();
+  chat.setupCast = { cast: [{ name: 'Ren', main: true }] };
+  stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'note', char: 'ren', field: 'style', text: 'talks in music metaphors', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  const job = async (k, l, fn) => fn();
+  const long = 'Ren is a plain-spoken, warm man who keeps his word and notices the people around him; he is steady under pressure and quietly protective of his friends.';
+  stub.answers.push(long);
+  await P.writeStatePortraits(chat, job);
+  chat.pinned = 'No music metaphors.';
+  stub.answers.push(long);
+  await P.writeStatePortraits(chat, job);
+  assert(/THE USER'S INSTRUCTIONS FOR THE STORY[\s\S]*No music metaphors/.test(stub.asked[stub.asked.length - 1]));
+});
+
 test2('size diagnostics: pinned message, the keeper\'s view, growth (measured only, nothing cut)', () => {
   const chat = newStory();
   const t = P.stateSizes(chat);

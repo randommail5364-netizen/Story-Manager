@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.2.3
+// @version      4.2.4
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1141,6 +1141,7 @@
       }
       case 'addSecret':
         if (!ch(c.owner) && !s.groups[c.owner]) return 'its owner is not a known character or group';
+        if ((c.knowers || []).some((k) => !ch(k))) return 'someone who knows it is not a known character';
         return String(c.text || '').trim() ? '' : 'no text';
       case 'knows': {
         const sec = s.secrets[c.secret];
@@ -1260,6 +1261,7 @@
       case 'addSecret': {
         const id = c.id && !s.secrets[c.id] ? c.id : newId(s.secrets, c.text);
         s.secrets[id] = { id, owner: c.owner, text: String(c.text), at: c.at, knows: { [c.owner]: { kind: 'knows', at: c.at, how: 'theirs' } } };
+        for (const k of c.knowers || []) if (!s.secrets[id].knows[k]) s.secrets[id].knows[k] = { kind: 'knows', at: c.at, how: 'there from the start' };
         return id;
       }
       case 'knows': {
@@ -1380,7 +1382,7 @@
     // whole group); a secret can be a group's own.
     const groupOf = (r) => { const id = findRef(s.groups, r, (g) => [g.name]); return s.groups[id] ? s.groups[id] : null; };
     const people = (list) => [...new Set(list.flatMap((r) => { const g = !s.chars[ch(r)] && groupOf(r); return g ? g.members : [ch(r)]; }))];
-    for (const k of ['owners', 'who']) if (Array.isArray(c[k])) c[k] = people(c[k]);
+    for (const k of ['owners', 'who', 'knowers']) if (Array.isArray(c[k])) c[k] = people(c[k]);
     if (Array.isArray(c.members)) c.members = c.members.map(ch);
     if (c.op === 'addThread' && !(c.owners || []).length && c.group && groupOf(c.group)) c.owners = groupOf(c.group).members.slice();
     if (c.op === 'addSecret' && typeof c.owner === 'string' && !s.chars[c.owner] && groupOf(c.owner)) c.owner = groupOf(c.owner).id;
@@ -1399,7 +1401,7 @@
     const refs = [];
     const single = { view: ['from', 'to'], bond: ['a', 'b'], set: ['char'], note: ['char'], knows: ['who'], join: ['char'], leave: ['char'], addSecret: ['owner'] }[c.op] || [];
     for (const k of single) if (typeof c[k] === 'string') refs.push(c[k]);
-    for (const k of { addThread: ['owners'], moment: ['who'], addGroup: ['members'], joinAll: ['chars'] }[c.op] || []) if (Array.isArray(c[k])) refs.push(...c[k].filter((x) => typeof x === 'string'));
+    for (const k of { addThread: ['owners'], moment: ['who'], addGroup: ['members'], joinAll: ['chars'], addSecret: ['knowers'] }[c.op] || []) if (Array.isArray(c[k])) refs.push(...c[k].filter((x) => typeof x === 'string'));
     const out = [];
     for (const r of refs) {
       const t = r.trim();
@@ -1434,7 +1436,7 @@
           if (s.seen[k] || changeProblem(s, add, ctx)) continue;
           add.id = applyChange(s, add);
           for (const key of ['char', 'from', 'to', 'a', 'b', 'who', 'owner']) if (typeof c[key] === 'string' && slug(c[key]) === add.id && !s.chars[c[key]]) c[key] = add.id;
-          for (const key of ['owners', 'who', 'members', 'chars']) if (Array.isArray(c[key])) c[key] = c[key].map((x) => (typeof x === 'string' && slug(x) === add.id && !s.chars[x] ? add.id : x));
+          for (const key of ['owners', 'who', 'members', 'chars', 'knowers']) if (Array.isArray(c[key])) c[key] = c[key].map((x) => (typeof x === 'string' && slug(x) === add.id && !s.chars[x] ? add.id : x));
           s.seen[k] = 1;
           accepted.push(add);
           log.push(Object.assign({ run: ctx.run || '' }, add, { seenKey: k }));
@@ -1522,7 +1524,7 @@
       '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","text":"what they want or promised, with any day/time"}',
       '- {"op":"step","thread":"lantern-trip","text":"progress made"}',
       '- {"op":"status","thread":"lantern-trip","status":"active|waiting|done|failed|cancelled","how":"...","quote":"exact words from that reply"}  done/failed/cancelled ONLY when it really happened (type "event"), with a quote copied exactly from the reply.',
-      '- {"op":"addSecret","id":"the-letter","owner":"mira","text":"..."}, {"op":"knows","secret":"the-letter","who":"ren","kind":"knows|suspects|believes","how":"...","quote":"exact words","belief":"what they wrongly believe (for believes)"}  "knows" needs a quote.',
+      '- {"op":"addSecret","id":"the-letter","owner":"mira","knowers":["ren"],"text":"..."}  (knowers: the others who already know it, e.g. who was there), {"op":"knows","secret":"the-letter","who":"ren","kind":"knows|suspects|believes","how":"...","quote":"exact words","belief":"what they wrongly believe (for believes)"}  "knows" needs a quote.',
       '- {"op":"moment","id":"the-fight","who":["mira","ren"],"level":"major|minor|routine","text":"what happened","impact":"how it hit them","consequence":"what it changed"}  important events only.',
       '- {"op":"momentAfter","moment":"the-fight","part":"resolution|lingering","text":"..."}  how an earlier important moment was resolved, or the feelings it still leaves.',
       '- {"op":"world","key":"the city","text":"..."}, {"op":"worldDrop","key":"..."}  setting, rules, places, the current date and time (key "time").',
@@ -1615,7 +1617,7 @@
     'You answer through the record_changes tool. Every change has every field; leave the ones a change does not use empty ("" or []).',
     'In that format: "people" holds the owners of a thread, the members of a group, or who is in a moment; "char" is the one character a change is about',
     '(for "knows": who knows; for "addSecret": whose secret; for "view": "char" is who feels it and "to" is about whom; for "bond": "char" and "to" are the two;',
-    'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"). For "merge" give "kind" ("thread" or "char"), "from" and "into".',
+    'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"; for "addSecret": "char" is whose secret it is and "people" everyone else who already knows it, e.g. the others who were there). For "merge" give "kind" ("thread" or "char"), "from" and "into".',
   ].join('\n');
   // The flat strict change → the change the state's checks read (unused fields dropped).
   function fromStrict(x) {
@@ -1630,7 +1632,7 @@
       case 'addGroup': c.members = people; break;
       case 'moment': c.who = people; break;
       case 'knows': c.who = c.char; delete c.char; break;
-      case 'addSecret': c.owner = c.char; delete c.char; break;
+      case 'addSecret': c.owner = c.char; delete c.char; if (people.length) c.knowers = people; break;
       case 'world': case 'worldDrop': if (!c.key && c.name) c.key = c.name; break;
       default: break;
     }
@@ -1854,13 +1856,14 @@
     if (chat.pinned && chat.pinned.trim()) out.push('## Must remember\n' + chat.pinned.trim());
     if (s.rules.length) out.push('## Rules\n' + s.rules.map((r) => '- ' + r.text).join('\n'));
     const time = s.world.time;
-    const here = Object.values(s.chars).filter((c) => c.kind === 'person' && live(c.fields.where).length);
+    // Everyone's latest known state (where, doing, feeling), newest first, with the reply it is
+    // from, so the story AI can tell who is in the current scene and what is older.
+    const nowOf = (c) => ['where', 'doing', 'feeling'].map((f) => [f, live(c.fields[f])[0]]).filter(([, i]) => i);
+    const here = Object.values(s.chars).filter((c) => c.kind === 'person' && nowOf(c).length)
+      .map((c) => [c, Math.max(...nowOf(c).map(([, i]) => i.from[0] || 0))]).sort((a, b) => b[1] - a[1]);
     const nowLines = [];
     if (time) nowLines.push('- Time: ' + time.text);
-    for (const c of here) {
-      const w = live(c.fields.where)[0], d = live(c.fields.doing)[0], f = live(c.fields.feeling)[0];
-      nowLines.push('- ' + c.name + ': ' + w.text + (d ? '; ' + d.text : '') + (f ? '; feeling ' + f.text : ''));
-    }
+    for (const [c, at] of here) nowLines.push('- ' + c.name + ' (as of reply ' + at + '): ' + nowOf(c).map(([f, i]) => (f === 'feeling' ? 'feeling ' : '') + i.text).join('; '));
     if (nowLines.length) out.push('## Now\n' + nowLines.join('\n'));
     const order = { active: 0, waiting: 1, dormant: 2 };
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])

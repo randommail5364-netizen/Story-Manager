@@ -493,6 +493,27 @@ test2('with DeepSeek the strict format is asked for; if the API refuses it, plai
   } finally { stub.callLLM = prev; Object.assign(stub.settings, { provider: undefined, baseUrl: undefined }); }
 });
 
+test2('"Now": everyone\'s latest state, newest first, with the reply it is from (also when only "doing" is known)', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 },
+    { op: 'set', char: 'mira', field: 'where', text: 'at the inn', at: 1 },
+    { op: 'set', char: 'ren', field: 'doing', text: 'in the studio mixing a track', at: 2 }, { op: 'set', char: 'ren', field: 'feeling', text: 'calm', at: 2 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }, { id: 'a2', at: 2, text: 'y' }]);
+  const t = P.statePinned(chat);
+  assert(/## Now\n- Ren \(as of reply 2\): in the studio mixing a track; feeling calm\n- Mira \(as of reply 1\): at the inn/.test(t), t);
+});
+
+test2('a secret can start out known by the others who were there', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'ana', name: 'Ana', at: 1 },
+    { op: 'addSecret', id: 'study', owner: 'ana', knowers: ['Bo', 'Cy'], text: 'what happened in the study', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  assert.deepStrictEqual(Object.keys(chat.state.secrets.study.knows).sort(), ['ana', 'bo', 'cy']);
+  assert(/Knows: Ana, Bo, Cy/.test(P.statePinned(chat)));
+});
+
 (async () => {
   for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
   console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');

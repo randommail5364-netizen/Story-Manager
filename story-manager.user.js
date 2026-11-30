@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.0.0
+// @version      4.0.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -7475,10 +7475,10 @@
             ' memory-keeper request' + (parts === 1 ? '' : 's') + '.' + cost +
             ' (Pinned facts, entries marked "Always send" and facts you added yourself are kept.)')) return;
           // A classic story is rebuilt in the facts format, if the user agrees.
-          const toFacts = !factsMode(chat) && confirm('Rebuild this story in the new facts format? (Recommended: the characters are built from facts taken out of every reply.) Cancel keeps the classic format.');
+          const toFacts = !stateMode(chat) && !factsMode(chat) && confirm('Rebuild this story in the new facts format? (Recommended: the characters are built from facts taken out of every reply.) Cancel keeps the classic format.');
           // Let an automatic update that started meanwhile finish first.
           for (let i = 0; busy[chat.id] && i < 600; i++) await sleep(500);
-          const old = { snap: snapshot(chat), log: chat.log.slice(), ids: chat.processedIds.slice(), count: chat.processedCount, read: chat.readCount,
+          const old = { waiting: chat.awaitingRebuild, snap: snapshot(chat), log: chat.log.slice(), ids: chat.processedIds.slice(), count: chat.processedCount, read: chat.readCount,
             format: chat.format, hidden: (chat.hiddenRecords || []).slice(), portraits: chat.portraits, classic: chat.classicEntries };
           chat.history = [old.snap].concat(chat.history).slice(0, 5);
           if (toFacts) { chat.classicEntries = cloneEntries(chat.entries); chat.format = 'facts'; }
@@ -7510,6 +7510,7 @@
             chat.hiddenRecords = old.hidden;
             chat.portraits = old.portraits;
             chat.classicEntries = old.classic;
+            if (old.waiting) chat.awaitingRebuild = true; // (still the old version's memory)
             chat.history.shift();
             await saveChat(chat);
             chat.readCount = old.read;
@@ -8156,6 +8157,10 @@
       'Storage: ' + (storageFailed ? 'FAILED — ' + storageFailed + '; nothing is saved until you reload' : hasGM ? 'Tampermonkey' : hasGMLegacy ? 'Tampermonkey (old style)' : 'browser') + '\n' +
       'Settings: saved here ' + (settings.settingsAt ? ago(settings.settingsAt) + ' (' + new Date(settings.settingsAt).toLocaleString() + ')' : 'never') +
         ' · on GitHub: ' + (!settings.githubToken ? 'sync off' : sync.remoteSettings ? 'saved ' + new Date(sync.remoteSettings.at).toLocaleString() + ', keeper ' + sync.remoteSettings.keeper : 'none yet') + '\n' +
+      (chat && stateMode(chat) ? 'Story state: ' + (chat.awaitingRebuild ? 'waiting for "Rebuild from whole chat" (made by the old version) · ' : '') + Object.keys(chat.state.chars).length + ' characters, ' +
+        Object.keys(chat.state.threads).length + ' threads, ' + Object.keys(chat.state.secrets).length + ' secrets, ' + chat.state.moments.length + ' moments, ' + (chat.stateLog || []).length + ' changes · ' +
+        (busy[chat.id] ? 'updating now: ' + ((progress[chat.id] || {}).step || '') + ' (' + ((progress[chat.id] || {}).done || 0) + ' of ' + ((progress[chat.id] || {}).total || '?') + ' steps)' : 'not updating') +
+        (chat.stateReport ? ' · last update (' + chat.stateReport.replies + '): ' + chat.stateReport.applied + ' applied, ' + chat.stateReport.rejected.length + ' refused' : '') + '\n' : '') +
       'Memory health: ' + (chat ? memoryHealth(chat) : 'no chat') + '\n' +
       (chat && factsMode(chat) ? 'Fact quality: ' + factQualityText(chat) + '\n' : '') +
       (chat && factsMode(chat) ? sortingText(chat) : '') +

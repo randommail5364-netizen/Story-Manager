@@ -111,7 +111,9 @@ test('where they are now is replaced; lasting facts need something that happened
   assert.deepStrictEqual(live.map((i) => i.text), ['the capital']);
   const r = c.apply([{ op: 'note', char: 'ren', field: 'skills', text: 'swordsmanship', at: 2, type: 'belief' }]);
   assert(/need something that happened/.test(why(r)), why(r));
-  assert(/use note/.test(why(c.apply([{ op: 'set', char: 'ren', field: 'skills', text: 'x', at: 2 }]))));
+  // ("set" on a list is read as "note": it adds, it does not replace.)
+  c.apply([{ op: 'set', char: 'ren', field: 'skills', text: 'archery', at: 2 }]);
+  assert(c.state.chars.ren.fields.skills.some((i) => i.text === 'archery'));
 });
 
 test('secrets: knowing needs a quote; suspecting and a false belief are kept apart; knowing is not undone', () => {

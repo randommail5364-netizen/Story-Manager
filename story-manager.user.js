@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.1.1
+// @version      4.1.3
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1005,7 +1005,7 @@
   // How they are now (each holds one current value, replaced when it changes).
   const NOW_FIELDS = ['where', 'doing', 'feeling', 'wants'];
   // Fields with one value (set replaces it); the rest are lists of items (note adds, drop retires).
-  const SINGLE_FIELDS = new Set(['basics', 'appearance', 'backstory'].concat(NOW_FIELDS));
+  const SINGLE_FIELDS = new Set(['basics', 'appearance'].concat(NOW_FIELDS));
   const CHAR_FIELDS = new Set(LASTING_FIELDS.concat(NOW_FIELDS, ['development']));
   const CHAR_KINDS = new Set(['person', 'place', 'group', 'item', 'creature', 'other']);
   // One character's own view of another.
@@ -1104,6 +1104,9 @@
         if (!s.groups[c.group]) return 'no such group';
         if (!GROUP_PARTS.has(c.part)) return 'unknown part "' + c.part + '"';
         return String(c.text || '').trim() ? '' : 'no text';
+      case 'joinAll':
+        if (!s.groups[c.group]) return 'no such group';
+        return (c.chars || []).every((m) => ch(m)) ? '' : 'a member is not a known character';
       case 'join': case 'leave':
         if (!s.groups[c.group]) return 'no such group';
         if (!ch(c.char)) return 'no such character';
@@ -1234,6 +1237,7 @@
       }
       case 'group': { const g = s.groups[c.group]; (g.parts[c.part] || (g.parts[c.part] = [])).push(mark({ text: String(c.text) })); return c.group; }
       case 'join': { const g = s.groups[c.group]; if (!g.members.includes(c.char)) g.members.push(c.char); return c.group; }
+      case 'joinAll': { const g = s.groups[c.group]; for (const m of c.chars) if (!g.members.includes(m)) g.members.push(m); return c.group; }
       case 'leave': { const g = s.groups[c.group]; g.members = g.members.filter((m) => m !== c.char); return c.group; }
       case 'addThread': {
         const id = c.id && !s.threads[c.id] ? c.id : newId(s.threads, c.text);
@@ -1303,7 +1307,7 @@
   // moments named by their name or a differently written ID instead of their exact ID.
   const SYNONYMS = {
     kind: { character: 'person', human: 'person', woman: 'person', man: 'person', girl: 'person', boy: 'person', people: 'person', location: 'place', building: 'place', room: 'place', object: 'item', thing: 'item', organization: 'group', organisation: 'group', band: 'group', team: 'group', animal: 'creature', pet: 'creature' },
-    threadKind: { plan: 'goal', wish: 'goal', aim: 'goal', vow: 'promise', commitment: 'promise', deal: 'promise', event: 'appointment', date: 'appointment', meeting: 'appointment', plan_event: 'appointment', question: 'mystery', secret: 'mystery', unknown: 'mystery' },
+    threadKind: { plan: 'goal', wish: 'goal', aim: 'goal', vow: 'promise', commitment: 'promise', deal: 'promise', event: 'appointment', date: 'appointment', meeting: 'appointment', plan_event: 'appointment', question: 'mystery', secret: 'mystery', unknown: 'mystery', routine: 'goal', task: 'goal', chore: 'goal', habit: 'goal', major: 'goal', minor: 'goal' },
     status: { open: 'active', ongoing: 'active', 'in progress': 'active', 'in-progress': 'active', pending: 'waiting', postponed: 'waiting', paused: 'waiting', completed: 'done', complete: 'done', resolved: 'done', fulfilled: 'done', achieved: 'done', kept: 'done', abandoned: 'cancelled', dropped: 'cancelled', canceled: 'cancelled', broken: 'failed' },
     field: { location: 'where', place: 'where', whereabouts: 'where', activity: 'doing', action: 'doing', mood: 'feeling', emotion: 'feeling', emotions: 'feeling', 'emotional state': 'feeling', emotional_state: 'feeling', state: 'feeling', want: 'wants', desire: 'wants', desires: 'wants', goal: 'wants', goals: 'wants',
       trait: 'personality', traits: 'personality', temperament: 'personality', value: 'values', motivation: 'motivations', ambition: 'motivations', ambitions: 'motivations', fear: 'fears', insecurities: 'fears', insecurity: 'fears', conflict: 'conflicts', speech: 'style', voice: 'style', communication: 'style', habits: 'patterns', habit: 'patterns', behaviour: 'patterns', behavior: 'patterns',
@@ -1337,6 +1341,27 @@
     if (c.status) c.status = syn('status', c.status);
     if (c.field) c.field = syn('field', c.field);
     if (c.part && (c.op === 'view' || c.op === 'bond')) c.part = syn('part', c.part);
+    // "note" on a one-value field is a "set", and "set" on a list is a "note".
+    if (c.op === 'note' && SINGLE_FIELDS.has(c.field) && !c.item) c.op = 'set';
+    else if (c.op === 'set' && c.field && CHAR_FIELDS.has(c.field) && !SINGLE_FIELDS.has(c.field)) c.op = 'note';
+    // Adding a group that is already there: only its new members join.
+    if (c.op === 'addGroup' && c.name) {
+      const id = findRef(s.groups, c.id || c.name, (g) => [g.name]);
+      const known = s.groups[id] || Object.values(s.groups).find((g) => normText(g.name) === normText(c.name));
+      if (known) {
+        const joining = (c.members || []).map((m) => findRef(s.chars, m, (x) => [x.name].concat(x.aliases || []))).filter((m) => s.chars[m] && !known.members.includes(m));
+        return joining.length ? { op: 'joinAll', group: known.id, chars: joining, at: c.at, by: c.by, type: 'event' } : { op: 'known', at: c.at };
+      }
+    }
+    // Adding someone who is already there: their new nicknames are added, nothing else.
+    if (c.op === 'addChar' && c.name) {
+      const id = findRef(s.chars, c.id || c.name, (x) => [x.name].concat(x.aliases || []));
+      const known = s.chars[id] || Object.values(s.chars).find((x) => [x.name].concat(x.aliases).some((n) => normText(n) === normText(c.name)));
+      if (known) {
+        const fresh = (c.aliases || []).concat(normText(c.name) !== normText(known.name) ? [c.name] : []).filter((a) => ![known.name].concat(known.aliases).some((n) => normText(n) === normText(a)));
+        return fresh.length ? { op: 'alias', char: known.id, name: fresh[0], at: c.at, by: c.by, type: 'event' } : { op: 'known', at: c.at };
+      }
+    }
     if (c.op === 'knows' && c.kind) c.kind = syn('know', c.kind);
     if (c.level) c.level = String(c.level).trim().toLowerCase();
     const charNames = (x) => [x.name].concat(x.aliases || []);
@@ -1362,9 +1387,14 @@
   function applyChanges(state, changes, ctx = {}) {
     const s = JSON.parse(JSON.stringify(state || emptyState()));
     const accepted = [], rejected = [], repeated = [], log = [];
+    // What a change refers to is made first (the keeper does not always list "add" before its use);
+    // otherwise the keeper's order is kept.
+    const FIRST = { addChar: 0, addGroup: 1, addThread: 2, addSecret: 2, moment: 2 };
+    const ordered = (changes || []).map((c, i) => [c, i]).sort((a, b) => ((FIRST[a[0] && a[0].op] ?? 3) - (FIRST[b[0] && b[0].op] ?? 3)) || a[1] - b[1]).map(([c]) => c);
     try {
-      for (const raw of changes || []) {
+      for (const raw of ordered) {
         const c = readChange(s, raw);
+        if (c.op === 'known') { repeated.push(raw); continue; }
         const key = changeKey(c);
         if (s.seen[key]) { repeated.push(c); continue; }
         const why = changeProblem(s, c, ctx);
@@ -1433,7 +1463,7 @@
       '{"notes":[{"reply":12,"text":"one short line: what happened"}],',
       ' "changes":[ ...change objects... ]}',
       '',
-      'Every change has "op", "at" (the reply number it comes from), "type" and "certainty":',
+      'Every change MUST have "op", "at" (the number of the reply it comes from, e.g. 12 for [R12]), "type" and "certainty":',
       '- type: "event" (it happened / was said or done in the story), "intention" (someone plans or wants it), "belief" (someone thinks it is so), "suspicion" (someone suspects it), "hypothetical" (only talked about as a possibility: do not record these).',
       '- certainty: "explicit" (the text says it), "inferred" (clearly implied), "uncertain" (a guess: avoid).',
       '',
@@ -1536,7 +1566,16 @@
     if (!ans) throw new Error('the keeper\'s answer could not be read (' + err + ')');
     const byAt = new Map(items.map((it) => [it.at, it]));
     const run = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-    const changes = ans.changes.map((c) => Object.assign({}, c, { at: Number(c.at), by: 'keeper' }));
+    // Which reply a change comes from. Without a usable "at" (the keeper often leaves it out):
+    // the reply its quote is in, else the only reply read, else the last one (what is true after them).
+    const inChunk = (at) => byAt.has(at);
+    const findAt = (c) => {
+      const n = Number(String(c.at == null ? '' : c.at).replace(/^\s*R/i, ''));
+      if (Number.isInteger(n) && inChunk(n)) return n;
+      if (c.quote) { const q = normText(c.quote); const hit = items.find((it) => normText((it.prompt || '') + ' ' + it.text).includes(q)); if (hit) return hit.at; }
+      return last;
+    };
+    const changes = ans.changes.map((c) => Object.assign({}, c, { at: findAt(c), by: 'keeper' }));
     const r = applyChanges(chat.state, changes, { maxAt: last, run, replyText: (at) => { const it = byAt.get(at); return it ? (it.prompt || '') + '\n' + it.text : ''; } });
     if (r.failed) throw new Error(r.rejected[0] ? r.rejected[0][1] : 'the changes could not be applied');
     // Changes about replies before this request (the keeper misnumbered) are refused.

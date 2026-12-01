@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.4.0
+// @version      4.5.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -652,6 +652,7 @@
     hideHelpers: true, // leave Story Manager's helper chats out of MiniApps' chat lists
     autoEnable: true, // manage new chats automatically
     newFormat: 'facts', // memory format for new stories: 'facts' or 'classic'
+    director: 'lively', // "What could happen next" ideas in the pinned message: 'off', 'gentle' or 'lively'
     threadsShown: 'records', // Open Threads in the pinned message: 'records' (built from the goals) or 'keeper' (the keeper's own text)
     momentsShown: 'important', // key moments in the pinned message: 'important' or 'all'
     blockSounds: true, // keep MiniApps' own sounds from taking the phone's audio
@@ -865,7 +866,7 @@
   // it works). The GitHub token, the button position and API keys stay on
   // each device.
   const SHARED_SETTINGS = ['provider', 'model', 'miniappsSlug', 'detail', 'holdBack', 'updateEvery', 'foldEvery', 'chapterSize', 'parallel', 'helperRotate',
-    'injectEvery', 'injectBudget', 'logAttach', 'pinMemory', 'memoryMessage', 'hideHelpers', 'autoEnable', 'newFormat', 'blockSounds', 'momentsShown', 'threadsShown'];
+    'injectEvery', 'injectBudget', 'logAttach', 'pinMemory', 'memoryMessage', 'hideHelpers', 'autoEnable', 'newFormat', 'blockSounds', 'momentsShown', 'threadsShown', 'director'];
   function sharedSettings() {
     const v = {};
     for (const k of SHARED_SETTINGS) if (settings[k] !== undefined) v[k] = settings[k];
@@ -1879,7 +1880,7 @@
     const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
     if (force) {
-      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.statePortraits = {};
+      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.statePortraits = {}; chat.directorIdeas = null;
     }
     const done = new Set(chat.log.map((e) => e.id));
     const todo = replies.filter((r) => !done.has(r.id));
@@ -1932,6 +1933,9 @@
       await chapters;
       if (chapterError) throw chapterError;
       try { await writeStatePortraits(chat, job); } catch (e) { if (e.stopped) throw e; } // (a failed portrait does not stop the update)
+      if ((settings.director || 'lively') !== 'off' && chat.log.length - ((chat.directorIdeas || {}).at || 0) >= DIRECTOR_EVERY) {
+        try { await job('update', 'Wrote ideas for what could happen next', () => writeDirectorIdeas(chat)); await saveChat(chat); } catch (e) { if (e.stopped) throw e; }
+      }
       await shortenChapters(chat, job);
       await saveChat(chat);
       await refreshMemoryMessage(chat);
@@ -1972,6 +1976,89 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // "What could happen next": ideas for the story AI, so things happen without the user asking.
+  // Every DIRECTOR_EVERY replies: who has been missing (and has a reason to show up), what is
+  // due, old threads that could come back, consequences, complications. Ideas only: never part
+  // of the state; only what then happens in the story is recorded.
+  // ---------------------------------------------------------------------------
+  const DIRECTOR_EVERY = 10;
+  const DIRECTOR_KINDS = ['missing', 'due', 'comeback', 'consequence', 'complication', 'offscreen', 'surprise'];
+  const GENTLE_KINDS = new Set(['missing', 'due', 'comeback']);
+  // When each character last took part in the story (the newest change about them).
+  function lastSeen(chat) {
+    const seen = {};
+    const s = chat.state;
+    const note = (id, at) => { if (s.chars[id] && at > (seen[id] || 0)) seen[id] = at; };
+    for (const c of chat.stateLog || []) {
+      for (const k of ['char', 'from', 'to', 'a', 'b', 'who', 'owner']) if (typeof c[k] === 'string') note(c[k], c.at);
+      for (const k of ['owners', 'who', 'members', 'knowers']) if (Array.isArray(c[k])) for (const x of c[k]) note(x, c.at);
+      if (c.op === 'addChar' && c.id) note(c.id, c.at);
+    }
+    return seen;
+  }
+  // The story's central character: the one the most changes are about (usually the user's).
+  function centralChar(chat) {
+    const n = {};
+    for (const c of chat.stateLog || []) for (const k of ['char', 'from', 'to', 'a', 'b', 'who']) if (typeof c[k] === 'string' && chat.state.chars[c[k]]) n[c[k]] = (n[c[k]] || 0) + 1;
+    return Object.entries(n).sort((a, b) => b[1] - a[1]).map(([id]) => id)[0] || null;
+  }
+  // What the manager itself sees, for the keeper to turn into ideas.
+  function directorSignals(chat) {
+    const s = chat.state;
+    const now = chat.log.length;
+    const seen = lastSeen(chat);
+    const me = centralChar(chat);
+    const live = (x, f) => (x.fields[f] || []).filter((i) => !i.retired && (!TRAIT_FIELDS.has(f) || established(i))).map((i) => i.text);
+    const L = [];
+    const missing = Object.values(s.chars).filter((c) => c.kind === 'person' && c.id !== me && now - (seen[c.id] || 0) >= 8)
+      .sort((a, b) => (seen[a.id] || 0) - (seen[b.id] || 0));
+    if (missing.length) {
+      L.push('NOT IN THE STORY FOR A WHILE (newest replies: ' + now + '):');
+      for (const c of missing) {
+        const towards = me && c.views[me] ? Object.entries(c.views[me]).map(([p, x]) => p + ': ' + x.text).join('; ') : '';
+        const traits = ['personality', 'patterns', 'wants', 'feeling', 'fears'].flatMap((f) => live(c, f)).slice(0, 6).join('; ');
+        L.push('- ' + c.name + ': last in reply ' + (seen[c.id] || '?') + ' (' + (now - (seen[c.id] || 0)) + ' replies ago)' + (traits ? '. Is: ' + traits : '') + (towards ? '. Towards ' + s.chars[me].name + ': ' + towards : ''));
+      }
+    }
+    const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status));
+    const due = open.filter((t) => t.kind === 'appointment' || t.kind === 'promise');
+    if (due.length) { L.push('', 'PLANS, PROMISES AND APPOINTMENTS STILL OPEN:'); for (const t of due) L.push('- ' + t.owners.map((o) => (s.chars[o] || {}).name || o).join(', ') + ': ' + t.text + ' (' + threadStatus(t, now) + ', opened in reply ' + t.openedAt + ')'); }
+    const quiet = open.filter((t) => threadStatus(t, now) === 'dormant' && !due.includes(t));
+    if (quiet.length) { L.push('', 'QUIET THREADS (could come back):'); for (const t of quiet) L.push('- ' + t.text + ' (since reply ' + t.openedAt + ')'); }
+    const recent = s.moments.slice(-6);
+    if (recent.length) { L.push('', 'RECENT IMPORTANT MOMENTS (may have consequences):'); for (const m of recent) L.push('- (reply ' + m.at + ') ' + m.text + (m.consequence ? '; since then: ' + m.consequence : '')); }
+    if (s.world.time) L.push('', 'TIME NOW: ' + s.world.time.text);
+    return L.join('\n');
+  }
+  function directorSystem(lively) {
+    return [
+      'You help a long interactive story stay alive: characters have their own lives and things happen without the user asking.',
+      'From the story state and the signals given, write 3 to 5 IDEAS for what could happen next, for the story AI to bring in when a scene allows.',
+      'Kinds: "missing" (someone not seen for a while comes looking, calls, texts or turns up, in a way that fits who they are — an affectionate, jealous one might come find him and pout; a shy one might text), ' +
+        '"due" (an appointment, deadline or promise that is now due), "comeback" (an old or quiet thread returns)' +
+        (lively ? ', "consequence" (something earlier has an effect now), "complication" (a small obstacle, a misunderstanding, a jealousy flare-up, someone noticing something), "offscreen" (what a character has been doing meanwhile shows), "surprise" (something unexpected that fits the world).' : '.'),
+      '- Each idea: 1 or 2 sentences, concrete, with names, and why it fits (their traits, how long they have been away, what is open).',
+      '- Only from what the state and signals say. Never invent big new facts; never decide what the user\'s character does, says or feels.',
+      '- Prefer the people missing longest who would mind most, and things that are due. Vary the kinds.',
+      'Answer with JSON only: {"ideas":[{"kind":"missing","text":"..."}]}',
+    ].join('\n');
+  }
+  async function writeDirectorIdeas(chat) {
+    const mode = settings.director || 'lively';
+    if (mode === 'off' || !Object.keys(chat.state.chars).length) return null;
+    const user = 'THE STORY STATE:\n<<<\n' + stateView(chat) + '\n>>>\n\nWHAT THE STORY MANAGER NOTICED:\n<<<\n' + (directorSignals(chat) || '(nothing in particular)') + '\n>>>\n\n' +
+      ((chat.pinned || '').trim() ? 'THE USER\'S INSTRUCTIONS FOR THE STORY (follow them):\n<<<\n' + chat.pinned.trim() + '\n>>>\n\n' : '') + 'Write the ideas now.';
+    const out = await callLLM(directorSystem(mode === 'lively'), user, 0, { json: true });
+    checkStop();
+    const t = String(out || '');
+    const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1));
+    const ideas = (Array.isArray(j.ideas) ? j.ideas : []).map((x) => ({ kind: String(x.kind || '').toLowerCase().trim(), text: String(x.text || '').trim() }))
+      .filter((x) => x.text && DIRECTOR_KINDS.includes(x.kind) && (mode === 'lively' || GENTLE_KINDS.has(x.kind)));
+    chat.directorIdeas = { at: chat.log.length, ideas };
+    return ideas;
+  }
+
   // A rewind: the reply numbered n (or a message before it) was deleted, edited or redone, so the
   // story goes on from there. Everything from reply n on is dropped and the state rebuilt from
   // its history, with no keeper request; the new replies are read as they come.
@@ -1980,6 +2067,7 @@
     if ((chat.reviewAt || 0) >= n) chat.reviewAt = Math.max(0, Math.floor((n - 1) / REVIEW_EVERY) * REVIEW_EVERY);
     // Portraits written from replies that are gone are written again later.
     for (const [id, p] of Object.entries(chat.statePortraits || {})) if ((p.at || 0) >= n) delete chat.statePortraits[id];
+    if (chat.directorIdeas && chat.directorIdeas.at >= n) chat.directorIdeas = null; // (written from replies that are gone)
     const gone = new Set(chat.log.filter((e) => e.at >= n).map((e) => e.id));
     chat.log = chat.log.filter((e) => e.at < n);
     chat.processedIds = chat.processedIds.filter((x) => !gone.has(x));
@@ -2017,6 +2105,8 @@
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])
       .sort((a, b) => order[a[1]] - order[b[1]] || ({ major: 0, minor: 1, routine: 2 }[a[0].level] - { major: 0, minor: 1, routine: 2 }[b[0].level]) || a[0].openedAt - b[0].openedAt);
     if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
+    const ideas = ((settings.director || 'lively') !== 'off' && chat.directorIdeas && chat.directorIdeas.ideas) || [];
+    if (ideas.length) out.push('## What could happen next\n(Ideas, not events. When a scene allows, bring in one of them naturally — or something like it — so the story moves without waiting for the user. Never force one, never use several at once, never decide what the user\'s character does.)\n' + ideas.map((x) => '- ' + x.text).join('\n'));
     const secrets = Object.values(s.secrets);
     if (secrets.length) {
       out.push('## Who knows what\n(Characters only know the secrets listed for them; never let anyone act on a secret they do not know.)\n' + secrets.map((x) => {
@@ -8927,7 +9017,7 @@
       entries: (chat.entries || []).map((e) => ({ name: e.name, kind: e.kind, aliases: e.aliases || [], text: e.text, pinText: e.pinText || '', miniText: e.miniText || '' })),
       pinnedMessage: pinned,
       state: chat.state || null, stateLog: chat.stateLog || [], stateReport: chat.stateReport || null, stateRefused: chat.stateRefused || [],
-      statePortraits: chat.statePortraits || {}, reviewAt: chat.reviewAt || 0,
+      statePortraits: chat.statePortraits || {}, reviewAt: chat.reviewAt || 0, directorIdeas: chat.directorIdeas || null,
     };
   }
   function exportForTesting() {
@@ -9021,6 +9111,8 @@
       el('option', { value: 'top-right' }, 'Top right'), el('option', { value: 'top-left' }, 'Top left'),
       el('option', { value: 'middle-right' }, 'Middle right'));
     f.buttonSide.value = s.buttonSide;
+    f.director = el('select', {}, el('option', { value: 'lively' }, 'Lively: also complications, consequences, surprises'), el('option', { value: 'gentle' }, 'Gentle: missing people, things due, old threads'), el('option', { value: 'off' }, 'Off'));
+    f.director.value = ['off', 'gentle'].includes(s.director) ? s.director : 'lively';
 
     const keyBox = el('div', {}, el('label', {}, 'API key'), f.apiKey, el('label', {}, 'Model'), f.model);
     const baseBox = el('div', {}, el('label', {}, 'Base URL'), f.baseUrl,
@@ -9065,6 +9157,7 @@
       newFormat: f.newFormat.value,
       momentsShown: f.momentsShown.value,
       threadsShown: f.threadsShown.value,
+      director: f.director.value,
       blockSounds: f.blockSounds.checked,
       hideHelpers: f.hideHelpers.checked,
       githubToken: f.githubToken.value.trim(),
@@ -9147,6 +9240,8 @@
       el('div', { class: 'row' }, f.autoEnable, el('label', { for: 'smx-auto' }, 'Automatically manage new chats')),
       el('div', { class: 'row' }, f.blockSounds, el('label', { for: 'smx-sounds' }, 'Block MiniApps\' own sounds (so your music is not paused)')),
       el('div', { class: 'hint' }, 'Stops MiniApps\' ringtones and notification sounds, and keeps its audio channel off until you tap something. Turn off if a MiniApps voice feature stops working.'),
+      el('label', {}, 'Ideas for what could happen next (so the story moves without you asking)'), f.director,
+      el('div', { class: 'hint' }, 'Every ' + DIRECTOR_EVERY + ' replies the keeper suggests a few things — someone you have not seen for a while, something due, an old promise, a complication — and the story AI brings one in when it fits. Ideas only: nothing is recorded until it happens in the story.'),
       el('label', {}, 'Button position'), f.buttonSide,
       el('div', { class: 'btns' },
         el('button', { class: 'btn primary', onclick: () => save(true) }, 'Save settings'),

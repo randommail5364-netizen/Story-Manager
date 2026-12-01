@@ -345,7 +345,7 @@ const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
   const makeChapter = (...a) => stub.makeChapter(...a);
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -603,6 +603,48 @@ test2('size diagnostics: pinned message, the keeper\'s view, growth (measured on
   const chat = newStory();
   const t = P.stateSizes(chat);
   assert(/pinned message \d+ characters/.test(t) && /% of its context/.test(t) && /per 100 replies/.test(t), t);
+});
+
+test2('ideas: someone missing for a while, with who she is and how she feels about him, is noticed by the manager itself', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'jacek', name: 'Jacek', at: 1 }, { op: 'addChar', id: 'hana', name: 'Hana', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 },
+    { op: 'note', char: 'hana', field: 'personality', text: 'very affectionate and easily jealous', at: 1 },
+    { op: 'view', from: 'hana', to: 'jacek', part: 'feelings', text: 'adores him', at: 1 },
+    { op: 'addThread', id: 'date', owners: ['jacek', 'mira'], kind: 'appointment', text: 'dinner with Mira on Friday', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  for (let i = 2; i <= 30; i++) {
+    stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'view', from: 'mira', to: 'jacek', part: 'feelings', text: 'happy ' + i, at: i }, { op: 'set', char: 'jacek', field: 'doing', text: 'with Mira ' + i, at: i }] }));
+    await P.readIntoState(chat, [{ id: 'a' + i, at: i, text: 'x' }]);
+  }
+  const sig = P.directorSignals(chat);
+  assert(/- Hana: last in reply 1 \(29 replies ago\)\. Is: very affectionate and easily jealous\. Towards Jacek: feelings: adores him/.test(sig), sig);
+  assert(!/- Mira: last in reply/.test(sig) && !/- Jacek: last/.test(sig), sig);
+  assert(/dinner with Mira on Friday/.test(sig));
+});
+
+test2('ideas are written, shown in the pinned message as ideas (not events); gentle keeps only missing/due/comeback; off shows none; a rewind before them drops them', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'hana', name: 'Hana', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  const answer = JSON.stringify({ ideas: [{ kind: 'missing', text: 'Hana comes looking for Jacek and pouts about being forgotten.' }, { kind: 'complication', text: 'Someone saw them at the party.' }, { kind: 'nonsense', text: 'x' }] });
+  stub.settings.director = 'lively';
+  stub.answers.push(answer);
+  await P.writeDirectorIdeas(chat);
+  assert.deepStrictEqual(chat.directorIdeas.ideas.map((x) => x.kind), ['missing', 'complication']);
+  assert(/## What could happen next\n\(Ideas, not events[\s\S]*- Hana comes looking for Jacek/.test(P.statePinned(chat)));
+  assert.strictEqual(Object.keys(chat.state.chars).length, 1, 'ideas never go into the state');
+  stub.settings.director = 'gentle';
+  stub.answers.push(answer);
+  await P.writeDirectorIdeas(chat);
+  assert.deepStrictEqual(chat.directorIdeas.ideas.map((x) => x.kind), ['missing']);
+  stub.settings.director = 'off';
+  assert(!/What could happen next/.test(P.statePinned(chat)));
+  stub.settings.director = 'lively';
+  chat.directorIdeas.at = 5;
+  P.rewindToReply(chat, 3);
+  assert.strictEqual(chat.directorIdeas, null);
+  delete stub.settings.director;
 });
 
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----

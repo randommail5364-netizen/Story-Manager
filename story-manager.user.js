@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.5.0
+// @version      4.6.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2745,26 +2745,32 @@
     return at;
   }
 
+  // A MiniApps bot by its slug (the name in its page address): its id, revision and model.
+  async function toolBySlug(slug) {
+    const tool = await rpc('GET', '/tools/s/' + encodeURIComponent(slug) + '?lang=en');
+    if (!tool || !tool.id) throw new Error('MiniApps bot "' + slug + '" not found');
+    const t = { slug, id: tool.id, title: tool.title || tool.name || slug, revision: tool.revision || 1, modelId: tool.modelId || (tool.model && tool.model.id) || tool.defaultModelId || '' };
+    // A bot without a model of its own uses MiniApps' default for it (as the site does).
+    if (!t.modelId) {
+      try {
+        const d = await rpc('GET', '/ai-models/defaults/by-tool/' + encodeURIComponent(tool.id) + '?revision=' + encodeURIComponent(t.revision));
+        t.modelId = (d && d.model && (d.model.id || (typeof d.model === 'string' ? d.model : ''))) || (d && d.modelId) || '';
+      } catch (e) { /* tried without one */ }
+    }
+    return t;
+  }
+  // The bot whose own page is open (its address is /<slug>, with no chat in it yet), or null.
+  const NOT_BOT_PAGES = /^(c|explore|search|settings|account|profile|login|signup|register|pricing|create|projects?|community|notifications|favorites|chats?|tools?|apps?|about|terms|privacy|help|blog|api)$/i;
+  function botPageSlug() {
+    if (UUID_RE.test(location.href)) return null;
+    const parts = location.pathname.split('/').filter(Boolean);
+    return parts.length === 1 && !NOT_BOT_PAGES.test(parts[0]) && /^[\w.-]{2,100}$/.test(parts[0]) ? parts[0] : null;
+  }
+
   async function callMiniAppsOnce(prompt, slot) {
     const helperChat = helperChats[slot];
     const slug = (compare.slug || settings.miniappsSlug || 'claude-37').trim();
-    if (!toolCache || toolCache.slug !== slug) {
-      const tool = await rpc('GET', '/tools/s/' + encodeURIComponent(slug) + '?lang=en');
-      if (!tool || !tool.id) throw new Error('MiniApps bot "' + slug + '" not found');
-      toolCache = {
-        slug,
-        id: tool.id,
-        revision: tool.revision || 1,
-        modelId: tool.modelId || (tool.model && tool.model.id) || tool.defaultModelId || '',
-      };
-      // A bot without a model of its own uses MiniApps' default for it (as the site does).
-      if (!toolCache.modelId) {
-        try {
-          const d = await rpc('GET', '/ai-models/defaults/by-tool/' + encodeURIComponent(tool.id) + '?revision=' + encodeURIComponent(toolCache.revision));
-          toolCache.modelId = (d && d.model && (d.model.id || (typeof d.model === 'string' ? d.model : ''))) || (d && d.modelId) || '';
-        } catch (e) { /* tried below without one */ }
-      }
-    }
+    if (!toolCache || toolCache.slug !== slug) toolCache = await toolBySlug(slug);
     // A tag finds this request's answer among the earlier ones in the chat.
     const tag = 'Request ' + uuid4().slice(0, 8);
     const body = {
@@ -6672,7 +6678,8 @@
   // copy of this chat's memory. For chats that got too long for the AI.
   async function continueInNewChat(chat, opts = {}) {
     // (An imported story: the bot is the one of the chat it was imported from, and its last part is the "last reply".)
-    const conv = await rpc('GET', '/conversations/' + (opts.botChatId || chat.id));
+    // (A bot given directly — importing on a bot's own page — or the one an existing chat uses.)
+    const conv = opts.tool ? { toolId: opts.tool.id, toolRevision: opts.tool.revision, modelId: opts.tool.modelId } : await rpc('GET', '/conversations/' + (opts.botChatId || chat.id));
     const toolId = conv && (conv.toolId || (conv.tool && conv.tool.id));
     if (!toolId) throw new Error('Could not find which bot this chat uses');
     const last = opts.lastText != null ? { text: opts.lastText } : [...(await fetchMessages(chat.id, { mode: 'latest' }))].reverse().find((m) => m.role === 'assistant');
@@ -6750,7 +6757,7 @@
     }
     return parts.map((p) => p.replace(/^\s{0,3}#{1,6}\s+/gm, '')); // (markdown headings: kept until here to find the chapters)
   }
-  async function importStory(botChatId, files) {
+  async function importStory(bot, files) {
     const list = [...files].filter((f) => /\.(txt|md)$/i.test(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     if (!list.length) throw new Error('choose .txt or .md files');
     const texts = [];
@@ -6771,7 +6778,7 @@
         if (r === 'skipped' || imp.log.length >= parts.length) break;
       }
       if (imp.log.length < parts.length) throw new Error('only ' + imp.log.length + ' of ' + parts.length + ' parts could be read');
-      return await continueInNewChat(imp, { botChatId, lastText: parts[parts.length - 1] });
+      return await continueInNewChat(imp, Object.assign({ lastText: parts[parts.length - 1] }, typeof bot === 'string' ? { botChatId: bot } : { tool: bot }));
     } finally {
       delete chats[id];
       await Store.set('chat:' + id, null);
@@ -7875,7 +7882,44 @@
     if (opened.size) for (const d of ui.body.querySelectorAll('details')) if (opened.has(keyOf(d))) d.open = true;
   }
 
+  // Choosing the files and importing: bot = an existing chat's id (its bot) or a bot found by its page.
+  function pickAndImport(bot, pathOf, note) {
+    const pick = el('input', { type: 'file', accept: '.txt,.md,text/plain,text/markdown', multiple: true });
+    pick.onchange = async () => {
+      if (!pick.files || !pick.files.length) return;
+      if (!confirm('Import ' + pick.files.length + ' file' + (pick.files.length === 1 ? '' : 's') + '? Story Manager reads the story (one keeper request per part, a few minutes for a long story), builds its memory, then starts a new chat with this bot that continues it. ' + (note || ''))) return;
+      try {
+        toast('Reading the story… (keep this page open)');
+        const id = await importStory(bot, pick.files);
+        location.href = pathOf(id);
+      } catch (e) {
+        toast(e.stopped ? 'Import stopped.' : 'Could not import the story: ' + (e.message || e), !e.stopped);
+      }
+    };
+    pick.click();
+  }
+  // A bot's own page (no chat yet): start a new story with this bot from an imported story.
+  const botPages = {}; // slug → { tool } once checked (tool null: not a bot)
+  function botPageView(slug, tool) {
+    return el('div', { class: 'status' },
+      el('b', {}, 'A new story with ' + (tool.title || 'this bot')),
+      el('div', {}, 'Import a story you have as .txt or .md files (one or several, read in name order). Story Manager reads it into the story memory, then starts a new chat with this bot that carries on from where the story ends — with the memory pinned in it.'),
+      el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => pickAndImport(tool, (id) => '/' + slug + '/c/' + id, '') }, 'Import a story (.txt / .md)')),
+      el('div', { class: 'hint' }, 'Tip: change "Y/N" and similar to your own name in the files first. The new chat uses your default persona.'));
+  }
+
   function memoryView() {
+    // A bot's own page: a new story with it (not the last chat's memory) — once MiniApps has
+    // confirmed the address is a bot (other one-word pages show the usual view).
+    const slug = botPageSlug();
+    if (slug && !storageFailed) {
+      const known = botPages[slug];
+      if (known && known.tool) return botPageView(slug, known.tool);
+      if (!known) {
+        botPages[slug] = { checking: true };
+        toolBySlug(slug).then((tool) => { botPages[slug] = { tool }; if (botPageSlug() === slug) renderPanel(true); }).catch(() => { botPages[slug] = { tool: null }; });
+      }
+    }
     if (storageFailed) return el('div', { class: 'status' }, el('div', { class: 'error' }, '⚠ Story Manager could not read its saved data from Tampermonkey this time, so it is paused to keep your memory safe. Reload the page.'));
     // The page shows a helper chat (Story Manager never makes those "current").
     const onPage = ((location.href.match(UUID_RE) || [])[0] || '').toLowerCase();
@@ -8103,21 +8147,7 @@
       }
     };
 
-    const importNew = () => {
-      const pick = el('input', { type: 'file', accept: '.txt,.md,text/plain,text/markdown', multiple: true });
-      pick.onchange = async () => {
-        if (!pick.files || !pick.files.length) return;
-        if (!confirm('Import ' + pick.files.length + ' file' + (pick.files.length === 1 ? '' : 's') + '? Story Manager reads the story (one keeper request per part, a few minutes for a long story), builds its memory, then starts a new chat with this bot that continues it. This chat stays as it is.')) return;
-        try {
-          toast('Reading the story… (keep this page open)');
-          const id = await importStory(chat.id, pick.files);
-          location.href = location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : '/c/' + id;
-        } catch (e) {
-          toast(e.stopped ? 'Import stopped.' : 'Could not import the story: ' + (e.message || e), !e.stopped);
-        }
-      };
-      pick.click();
-    };
+    const importNew = () => pickAndImport(chat.id, (id) => (location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : '/c/' + id), 'This chat stays as it is.');
 
     const undo = async () => {
       if (!chat.history.length) return;

@@ -791,6 +791,17 @@ test2('Meanwhile: asks with the current scene, the state and who is away; the an
   assert(/In the scene[\s\S]*Mira:\s+Teases him[\s\S]*Meanwhile[\s\S]*Hana:\s+Restless at home/.test(v.text) && /Copy as one note/.test(v.text), v.text);
 });
 
+test2('panel: marking a romantic interest by hand; Meanwhile is told to use only the marked ones; only you can mark', async () => {
+  const chat = viewChat();
+  const mira = open(VV.stateCharactersView(chat).kids.find((d) => /^Mira/.test(d.kids[0].text)));
+  await find(mira, (n) => n.tag === 'button' && /Mark as romantic interest/.test(n.text)).listeners.click[0]();
+  assert.strictEqual(chat.state.chars.mira.romance, true);
+  assert(/^💕 Mira/.test(VV.stateCharactersView(chat).kids.find((d) => /Mira/.test(d.kids[0].text)).kids[0].text));
+  assert(/Mira \[MARKED BY THE USER AS A ROMANTIC INTEREST\]/.test(P.castByLastScene(chat)), P.castByLastScene(chat));
+  const r = VV.applyChanges(chat.state, [{ op: 'romance', char: 'ren', on: true, at: 2 }], { maxAt: 2 });
+  assert(/only you/.test(r.rejected[0][1]));
+});
+
 test2('your edits survive a rewind to before them (unless what they are about is gone)', () => {
   const c = story(['a', 'b', 'c', 'd']);
   c.apply(cast('Ren'));

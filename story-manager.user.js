@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.7.5
+// @version      4.8.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1193,6 +1193,9 @@
       case 'rule':
         if (by !== 'user') return 'only you set rules';
         return String(c.text || '').trim() ? '' : 'no text';
+      case 'romance':
+        if (by !== 'user') return 'only you mark romantic interests';
+        return ch(c.char) ? '' : 'no such character';
       case 'ruleDrop':
         if (by !== 'user') return 'only you change rules';
         return s.rules.some((r) => normText(r.text) === normText(c.text)) ? '' : 'no such rule';
@@ -1309,6 +1312,7 @@
           b.owners = [...new Set(b.owners.concat(a.owners))];
           b.openedAt = Math.min(a.openedAt, b.openedAt);
           (b.mergedFrom || (b.mergedFrom = [])).push(c.from);
+        if (a.romance) b.romance = true;
           delete s.threads[c.from];
           return c.into;
         }
@@ -1330,6 +1334,7 @@
       }
       case 'rule': s.rules.push({ text: String(c.text), at: c.at }); return s.rules.length - 1;
       case 'ruleDrop': s.rules = s.rules.filter((r) => normText(r.text) !== normText(c.text)); return null;
+      case 'romance': if (c.on) s.chars[c.char].romance = true; else delete s.chars[c.char].romance; return c.char;
       case 'retext': { const t = s.threads[c.thread]; t.text = String(c.text); mark(t); return c.thread; }
       default: throw new Error('unknown change ' + c.op);
     }
@@ -2043,7 +2048,7 @@
       return out.join(' | ');
     };
     return Object.values(s.chars).filter((c) => c.kind === 'person' && c.id !== me).sort((a, b) => (at[a.id] || 0) - (at[b.id] || 0))
-      .map((c) => '- ' + c.name + ': last proper scene in reply ' + (at[c.id] || '?') + ' (' + (now - (at[c.id] || 0)) + ' replies ago)' + (both(c) ? '. ' + both(c) : '')).join('\n');
+      .map((c) => '- ' + c.name + (c.romance ? ' [MARKED BY THE USER AS A ROMANTIC INTEREST]' : '') + ': last proper scene in reply ' + (at[c.id] || '?') + ' (' + (now - (at[c.id] || 0)) + ' replies ago)' + (both(c) ? '. ' + both(c) : '')).join('\n');
   }
   // The story's central character: the one the most changes are about (usually the user's).
   function centralChar(chat) {
@@ -8585,11 +8590,12 @@
             const t = ask(STATE_LABEL[field] + ' of ' + c.name + ':');
             if (t) userEdit(chat, { op: SINGLE_FIELDS.has(field) ? 'set' : 'note', char: c.id, field, text: t });
           }),
+          tiny(c.romance ? '💕 Romantic interest ✓' : '💕 Mark as romantic interest', 'Meanwhile then uses your marked ones', () => userEdit(chat, { op: 'romance', char: c.id, on: !c.romance }, c.romance ? 'No longer marked.' : 'Marked as a romantic interest.')),
           tiny('✎ Name', 'Rename', () => { const t = ask('New name for ' + c.name + ' (the old one is kept as a nickname):', c.name); if (t && t !== c.name) userEdit(chat, { op: 'rename', char: c.id, name: t }); }),
           tiny('Merge into…', 'The same person under another name', () => { const t = ask('Merge ' + c.name + ' into which character? (their name)'); if (t) userEdit(chat, { op: 'merge', kind: 'char', from: c.id, into: t }); })));
         return L;
       };
-      const d = el('details', { class: 'entrybox' }, el('summary', {}, c.name + (c.aliases.length ? ' (' + c.aliases.join(', ') + ')' : '') + (c.kind !== 'person' ? ' — ' + c.kind : '') + ' · ' + n));
+      const d = el('details', { class: 'entrybox' }, el('summary', {}, (c.romance ? '💕 ' : '') + c.name + (c.aliases.length ? ' (' + c.aliases.join(', ') + ')' : '') + (c.kind !== 'person' ? ' — ' + c.kind : '') + ' · ' + n));
       // (Drawn when opened: a long story has many characters.)
       d.addEventListener('toggle', () => { if (d.open && d.children.length === 1) d.append(...body()); });
       return d;
@@ -8640,6 +8646,7 @@
       case 'world': return 'world — ' + c.key + ': ' + t(c.text);
       case 'merge': return 'merged ' + c.from + ' into ' + c.into;
       case 'rule': return 'rule: ' + t(c.text);
+      case 'romance': return nm(c.char) + (c.on ? ' marked' : ' no longer marked') + ' as a romantic interest';
       case 'ruleDrop': return 'rule removed: ' + t(c.text);
       default: return c.op + ' ' + t(c.text || c.name || '');
     }
@@ -8682,7 +8689,7 @@
       'You help the user of a long interactive story. They are about to write their next message and want to know what the characters IN the current scene would do next, and what the OTHER characters are doing right now, off-screen, so they can bring it into the story.',
       'You get the story state, what the story manager noticed (who has been away and for how long, what is open), and the current scene (the latest replies).',
       'First, EVERY character IN the current scene (not the user\'s own character): what they would do or say next, in one or two sentences — their reaction to what just happened and to the user\'s newest message if there is one, what they want from this moment, and how they would act on it, in a way that fits who they are.',
-      'Then the OTHERS: exactly the 3 characters who are romantic interests of the user\'s character (girlfriends, boyfriends, partners, spouses, lovers, love interests — judge from the relationships given) and are NOT in the current scene, choosing those whose last proper scene is the longest ago (the CAST list gives it). Fewer if there are fewer. For each, write what they are doing right now, in one or two sentences, in a way that fits who they are: their personality, their mood, what they want, how they feel about the user\'s character, how long they have been away, what is open between them, and the time of day.',
+      'Then the OTHERS: exactly the 3 characters who are romantic interests of the user\'s character and are NOT in the current scene. If the CAST list marks any as [MARKED BY THE USER AS A ROMANTIC INTEREST], use ONLY marked ones; otherwise judge who they are (girlfriends, boyfriends, partners, spouses, lovers, love interests) from the relationships given. Among them, choosing those whose last proper scene is the longest ago (the CAST list gives it). Fewer if there are fewer. For each, write what they are doing right now, in one or two sentences, in a way that fits who they are: their personality, their mood, what they want, how they feel about the user\'s character, how long they have been away, what is open between them, and the time of day.',
       '- Make it concrete and alive: where they are, what they are up to, what is on their mind — and whether they are about to act (call, text, show up, plan something).',
       '- Someone affectionate and easily jealous who has not seen him for a while is not calmly reading a book: she is restless, checking her phone, maybe on her way.',
       '- Only from what the state and the scene say. Never invent big new facts, never decide what the user\'s character does, says or feels.',

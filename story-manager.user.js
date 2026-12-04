@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.7.3
+// @version      4.7.4
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1455,7 +1455,7 @@
   // (so a thread added earlier in the same answer can be closed later in it). Repeats of a
   // change already applied are skipped. All accepted changes go in together or none do.
   // ctx: { maxAt, replyText(at), run }. Returns { state, accepted, rejected, repeated, log }.
-  const changeKey = (c) => JSON.stringify(Object.keys(c).filter((k) => k !== 'run' && k !== 'quote' && k !== 'how' && k !== 'seenKey').sort().map((k) => [k, c[k]]));
+  const changeKey = (c) => JSON.stringify(Object.keys(c).filter((k) => k !== 'run' && k !== 'quote' && k !== 'how' && k !== 'seenKey' && k !== 'v').sort().map((k) => [k, c[k]]));
   function applyChanges(state, changes, ctx = {}) {
     const s = JSON.parse(JSON.stringify(state || emptyState()));
     const accepted = [], rejected = [], repeated = [], log = [];
@@ -1477,7 +1477,7 @@
           for (const key of ['owners', 'who', 'members', 'chars', 'knowers']) if (Array.isArray(c[key])) c[key] = c[key].map((x) => (typeof x === 'string' && slug(x) === add.id && !s.chars[x] ? add.id : x));
           s.seen[k] = 1;
           accepted.push(add);
-          log.push(Object.assign({ run: ctx.run || '' }, add, { seenKey: k }));
+          log.push(Object.assign({ run: ctx.run || '' }, add, { seenKey: k }, ctx.v ? { v: ctx.v } : {}));
         }
         const key = changeKey(c);
         if (s.seen[key]) { repeated.push(c); continue; }
@@ -1488,7 +1488,7 @@
         if (/^add/.test(c.op) || c.op === 'moment') c.id = id;
         s.seen[key] = 1;
         accepted.push(c);
-        log.push(Object.assign({ run: ctx.run || '' }, c, { seenKey: key }));
+        log.push(Object.assign({ run: ctx.run || '' }, c, { seenKey: key }, ctx.v ? { v: ctx.v } : {}));
       }
     } catch (e) {
       return { state, accepted: [], rejected: (changes || []).map((c) => [c, 'could not be applied: ' + (e.message || e)]), repeated: [], log: [], failed: true };
@@ -1724,7 +1724,7 @@
     const { r, ans, run } = await askChanges(chat, stateSystem(), user, items, slot);
     for (const it of items) {
       const note = ans.notes.find((x) => Number(x.reply) === it.at);
-      chat.log.push({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run });
+      chat.log.push(Object.assign({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run }, SM_VERSION ? { v: SM_VERSION } : {}));
     }
     reportChanges(chat, first === last ? 'reply ' + first : 'replies ' + first + '–' + last, r);
     return r;
@@ -1771,7 +1771,7 @@
       return last;
     };
     const changes = ans.changes.map((c) => Object.assign({}, c, { at: findAt(c), by: 'keeper' }));
-    const r = applyChanges(chat.state, changes, { maxAt: last, run, replyText: (at) => { const it = byAt.get(at); return it ? (it.prompt || '') + '\n' + it.text : ''; } });
+    const r = applyChanges(chat.state, changes, { maxAt: last, run, v: SM_VERSION, replyText: (at) => { const it = byAt.get(at); return it ? (it.prompt || '') + '\n' + it.text : ''; } });
     if (r.failed) throw new Error(r.rejected[0] ? r.rejected[0][1] : 'the changes could not be applied');
     chat.state = r.state;
     chat.stateLog = (chat.stateLog || []).concat(r.log);
@@ -1850,7 +1850,7 @@
         if (t.length < 120) throw new Error('the memory keeper did not write a usable portrait of ' + c.name);
         return t;
       });
-      chat.statePortraits[c.id] = { text, changes: n, at: chat.log.length, must: (chat.pinned || '').trim() };
+      chat.statePortraits[c.id] = { text, changes: n, at: chat.log.length, must: (chat.pinned || '').trim(), v: SM_VERSION };
       await saveChat(chat);
     }
   }
@@ -1939,6 +1939,7 @@
         try { await job('update', 'Wrote ideas for what could happen next', () => writeDirectorIdeas(chat)); await saveChat(chat); } catch (e) { if (e.stopped) throw e; }
       }
       await shortenChapters(chat, job);
+      chat.lastError = ''; // (this run finished: an older error no longer applies)
       await saveChat(chat);
       await refreshMemoryMessage(chat);
       return 'done';
@@ -1946,6 +1947,7 @@
       await chapters.catch(() => {});
       if (e.stopped) { await saveChat(chat); toast('Stopped. What was finished is kept; tap "Update now" to continue.'); return 'stopped'; }
       chat.lastError = String(e.message || e);
+      chat.lastErrorV = SM_VERSION;
       await saveChat(chat);
       toast('Story update failed: ' + chat.lastError, true);
       return 'failed';
@@ -1971,6 +1973,7 @@
         () => makeChapter(chat, items.map((e) => ({ id: e.id, text: raw.get(e.id) || e.text })), undefined, undefined, 1));
       // (A rewind meanwhile may have dropped these replies: then the chapter is not kept.)
       if (!items.every((e) => chat.log.includes(e))) return;
+      if (SM_VERSION) ch.v = SM_VERSION;
       chat.chapters.push(ch);
       for (const e of items) e.chapter = chat.chapters.length - 1;
       await saveChat(chat);
@@ -8236,7 +8239,9 @@
           ' ', el('button', { class: 'btn', onclick: () => { stopRequested[chat.id] = true; toast('Stopping after the current request…'); } }, '■ Stop')) : null,
         !isBusy && chat.backlog ? el('div', { class: 'error' }, '⚠ ' + chat.backlog.messages + ' messages are not in the memory yet (about ' +
           chat.backlog.requests + ' requests). Tap "Update now" to read them.') : null,
-        chat.lastError ? el('div', { class: 'error' }, '⚠ ' + chat.lastError) : null,
+        // The last error, until an update finishes — or until dismissed; one from an older version says so.
+        chat.lastError ? el('div', { class: 'error' }, '⚠ ' + chat.lastError + (stateMode(chat) && chat.lastErrorV !== SM_VERSION ? ' (from an older version of Story Manager)' : '') + ' ',
+          el('button', { class: 'btn', style: 'padding:2px 8px;font-size:12px', onclick: async () => { chat.lastError = ''; await saveChat(chat); renderPanel(true); } }, '✕')) : null,
         chatErrors[chat.id] && TOO_LONG_RE.test(chatErrors[chat.id].error)
           ? el('div', { class: 'error' }, '⚠ This chat has become too long for the AI (MiniApps sends the whole chat every time). Tap "Continue in a new chat" below to carry the story on in a fresh chat.') : null,
         memoryInMessage(chat)
@@ -8746,6 +8751,12 @@
     return [...by.keys()].sort((a, b) => (!a) - (!b) || cmp(a, b)).map((v) => (v ? 'v' + v : 'an older version') + ' (' + by.get(v) + ')');
   }
   function versionLine(chat) {
+    if (stateMode(chat)) {
+      const count = (items) => { const by = new Map(); for (const x of items) { const v = x.v || ''; by.set(v, (by.get(v) || 0) + 1); } return [...by.entries()].sort((a, b) => (!a[0]) - (!b[0]) || b[0].localeCompare(a[0], undefined, { numeric: true })).map(([v, n]) => (v ? 'v' + v : 'older') + ' (' + n + ')').join(', '); };
+      const parts = [['replies read', chat.log], ['changes', chat.stateLog || []], ['chapters', chat.chapters], ['portraits', Object.values(chat.statePortraits || {})]].filter(([, xs]) => xs.length);
+      return el('div', {}, 'Story Manager ', el('b', {}, 'v' + (SM_VERSION || '?')), ' (this version)',
+        ...parts.map(([what, xs]) => el('div', { class: 'hint' }, 'Built with — ' + what + ': ' + count(xs))));
+    }
     if (!chat.log.length && !chat.rebuiltWith) return null;
     const list = summaryVersions(chat);
     return el('div', {}, 'Summaries made with Story Manager: ', el('b', {}, list.join(', ') || '—'),

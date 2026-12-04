@@ -344,6 +344,7 @@ const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---
 const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
   const makeChapter = (...a) => stub.makeChapter(...a);
+  const SM_VERSION = '9.9.9';
   const callLLM = (...a) => stub.callLLM(...a);
   ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
@@ -376,6 +377,7 @@ test2('a keeper answer is checked and applied; summaries kept per reply; refused
   assert.strictEqual(chat.state.threads.lanterns.status, 'done');
   assert.strictEqual(chat.log.length, 2);
   assert(/promised/.test(chat.log[0].text) && chat.log[0].at === 1 && chat.log[0].folded);
+  assert(chat.log[0].v === '9.9.9' && chat.stateLog.every((c) => c.v === '9.9.9'), 'each reply read and each change records the version that made it');
   assert.strictEqual(chat.stateReport.rejected.length, 1);
   assert(/\[R1 — the user wrote before it\]\nhi/.test(stub.asked[0]) && /THE STATE NOW/.test(stub.asked[0]));
 });

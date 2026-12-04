@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.7.2
+// @version      4.7.3
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1906,7 +1906,9 @@
     // Chapters are written in a second helper slot while the next replies are read.
     let chapters = Promise.resolve();
     let chapterError = null;
-    const moreChapters = () => { chapters = chapters.then(() => writeStateChapters(chat, job, raw)).catch((e) => { chapterError = chapterError || e; }); };
+    // A chapter that fails does not stop the story being read: it is written at the next update
+    // (its replies stay waiting for a chapter). Only a stop ends the run.
+    const moreChapters = () => { chapters = chapters.then(() => writeStateChapters(chat, job, raw)).catch((e) => { if (e.stopped) chapterError = chapterError || e; }); };
     try {
       for (const ch of chunks) {
         const range = ch.length === 1 ? 'reply ' + ch[0].at : 'replies ' + ch[0].at + '–' + ch[ch.length - 1].at;
@@ -3545,7 +3547,8 @@
       'JOB: CHAPTER. Write chapter ' + n + ' now.';
     const out = cleanOutput(await callLLM(chapterSystem(), user, slot));
     checkStop();
-    const m = out.match(/^[^\S\n]*[*#_]*[^\S\n]*=+[^\S\n]*CHAPTER\b[^\S\n]*:?([^\n=]*?)[^\S\n]*=+[^\n]*$/im);
+    // The heading "=== CHAPTER: Title ===" — the text may start on the same line after it.
+    const m = out.match(/^[^\S\n]*[*#_]*[^\S\n]*=+[^\S\n]*CHAPTER\b[^\S\n]*:?([^\n=]*?)[^\S\n]*=+[*#_]*/im);
     const title = (m ? m[1] : '').replace(/^\s*\d+\s*[:.–—-]\s*/, '').replace(/[*_#]/g, '').trim();
     const text = cleanChapterText(squashRepeats(dropReasoning((m ? out.slice(m.index + m[0].length) : out).trim())));
     if (text.length < 80) throw new Error('Memory keeper gave an unusable chapter: "' + out.slice(0, 120) + '"');

@@ -665,6 +665,25 @@ test2('the cast by last proper scene: being mentioned or felt about by others do
   assert(!/- Jacek:/.test(list), 'the central character is not listed');
 });
 
+test2('a chapter whose text starts on the heading line is read (it was thrown away as "unusable")', async () => {
+  const start = src.indexOf('  async function makeChapter(');
+  let depth = 0, end = start;
+  for (let i = src.indexOf('{', start); i < src.length; i++) { if (src[i] === '{') depth++; else if (src[i] === '}' && --depth === 0) { end = i + 1; break; } }
+  let answer = '';
+  const make = new Function('callLLM', 'return (' + src.slice(start, end).replace(/^\s*async function makeChapter/, 'async function makeChapter') + ');')(async () => answer);
+  const deps = 'const cleanOutput = (x) => x, cleanChapterText = (x) => x, squashRepeats = (x) => x, dropReasoning = (x) => x, chapterSystem = () => "", formatEvents = () => "", checkStop = () => {};';
+  const mk = new Function('callLLM', deps + '\n' + src.slice(start, end) + '\nreturn makeChapter;')(async () => answer);
+  const body = 'The user turned the gala\'s question on all nine of them, and each answered in turn while the room went quiet around the table.';
+  answer = '=== CHAPTER: The Dangerous Questions Game === ' + body;
+  let ch = await mk({ chapters: [] }, [{ id: 'a', text: 'x' }]);
+  assert.strictEqual(ch.title, 'The Dangerous Questions Game');
+  assert.strictEqual(ch.text, body);
+  answer = '=== CHAPTER: The Gala ===\n' + body;
+  ch = await mk({ chapters: [] }, [{ id: 'a', text: 'x' }]);
+  assert(ch.title === 'The Gala' && ch.text === body);
+  assert(make);
+});
+
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----
 const viewsSrc = src.slice(src.indexOf('  const STATE_LABEL = {'), src.indexOf('  // A story from the old version: waiting for its rebuild.'));
 function fakeDom() {

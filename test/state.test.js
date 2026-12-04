@@ -345,7 +345,7 @@ const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
   const makeChapter = (...a) => stub.makeChapter(...a);
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -657,11 +657,11 @@ function fakeDom() {
   return { createElement: mk };
 }
 const V = new Function('stub', 'document', core + `
-  const { busy, toast, saveChat, renderPanel, prompt, confirm, ago, fetchMessages, storyReplies, stateView, directorSignals, MEM_BLOCK_RE } = stub;
+  const { busy, toast, saveChat, renderPanel, prompt, confirm, ago, fetchMessages, storyReplies, stateView, directorSignals, centralChar, MEM_BLOCK_RE } = stub;
   const callLLM = (...a) => stub.callLLM(...a);
   function el(tag, attrs, ...kids) { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs || {})) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v != null && v !== false) e.setAttribute(k, v); } for (const kid of kids.flat()) if (kid != null) e.append(kid); return e; }
   ` + viewsSrc + '\nreturn { writeMeanwhile, meanwhileView, meanwhileNote, meanwhileList, stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
-const vstub = { ago: () => 'just now', MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, storyReplies: (...a) => P.storyReplies(...a), stateView: (...a) => P.stateView(...a), directorSignals: (...a) => P.directorSignals(...a),
+const vstub = { ago: () => 'just now', MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, storyReplies: (...a) => P.storyReplies(...a), stateView: (...a) => P.stateView(...a), directorSignals: (...a) => P.directorSignals(...a), centralChar: (...a) => P.centralChar(...a),
   fetchMessages: async () => vstub.msgs, msgs: [], asked: [], llm: [], callLLM: async (system, user) => { vstub.asked.push(user); return vstub.llm.shift(); }, busy: {}, toasts: [], toast: (m) => vstub.toasts.push(m), saveChat: async () => {}, renderPanel: () => {}, answers: [], prompt: () => vstub.answers.shift(), confirm: () => true };
 const VV = V(vstub, fakeDom());
 const viewChat = () => {
@@ -724,16 +724,17 @@ test2('Meanwhile: asks with the current scene, the state and who is away; the an
   const chat = viewChat();
   chat.id = 'c1';
   vstub.msgs = [{ id: 'u1', role: 'user', text: 'I wave.' }, { id: 'a1', role: 'assistant', text: 'Mira waves back at the café.' }, { id: 'u2', role: 'user', text: 'I order coffee.' }];
-  vstub.llm.push(JSON.stringify({ others: [{ name: 'Hana', doing: 'Restless at home, checking her phone; about to call.' }], breakIn: 'Hana calls.' }));
+  vstub.llm.push(JSON.stringify({ inScene: [{ name: 'Mira', next: 'Teases him about his coffee order.' }], others: [{ name: 'Hana', doing: 'Restless at home, checking her phone; about to call.' }], breakIn: 'Hana calls.' }));
   const before = JSON.stringify(chat.state);
   const m = await VV.writeMeanwhile(chat);
   const asked = vstub.asked[vstub.asked.length - 1];
   assert(/THE CURRENT SCENE[\s\S]*Mira waves back at the café/.test(asked) && /NEWEST MESSAGE \(not answered yet\):\nI order coffee\./.test(asked) && /THE STORY STATE/.test(asked), asked);
   assert.strictEqual(JSON.stringify(chat.state), before, 'nothing goes into the state');
-  assert.strictEqual(VV.meanwhileNote(m), '(Meanwhile: Hana — Restless at home, checking her phone; about to call. Hana calls.)');
-  assert.strictEqual(VV.meanwhileList(m), 'Hana: Restless at home, checking her phone; about to call.\nCould break in now: Hana calls.');
+  assert(/What would the characters in the scene do next/.test(asked));
+  assert.strictEqual(VV.meanwhileNote(m), '(In the scene: Mira — Teases him about his coffee order.) (Meanwhile: Hana — Restless at home, checking her phone; about to call. Hana calls.)');
+  assert.strictEqual(VV.meanwhileList(m), 'Mira (here): Teases him about his coffee order.\nHana: Restless at home, checking her phone; about to call.\nCould break in now: Hana calls.');
   const v = VV.meanwhileView(chat);
-  assert(/Hana:\s+Restless at home/.test(v.text) && /Copy as one note/.test(v.text), v.text);
+  assert(/In the scene[\s\S]*Mira:\s+Teases him[\s\S]*Meanwhile[\s\S]*Hana:\s+Restless at home/.test(v.text) && /Copy as one note/.test(v.text), v.text);
 });
 
 test2('your edits survive a rewind to before them (unless what they are about is gone)', () => {

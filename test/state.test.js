@@ -345,7 +345,7 @@ const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
   const makeChapter = (...a) => stub.makeChapter(...a);
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -647,6 +647,24 @@ test2('ideas are written, shown in the pinned message as ideas (not events); gen
   delete stub.settings.director;
 });
 
+test2('the cast by last proper scene: being mentioned or felt about by others does not count; how she and he see each other is given', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'jacek', name: 'Jacek', at: 1 }, { op: 'addChar', id: 'hana', name: 'Hana', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 },
+    { op: 'view', from: 'hana', to: 'jacek', part: 'feelings', text: 'his girlfriend, adores him', at: 1 },
+    { op: 'set', char: 'mira', field: 'where', text: 'at the café', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  for (let i = 2; i <= 20; i++) {
+    stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'set', char: 'mira', field: 'doing', text: 'talking ' + i, at: i }, { op: 'set', char: 'jacek', field: 'doing', text: 'listening ' + i, at: i },
+      { op: 'view', from: 'jacek', to: 'hana', part: 'thinks', text: 'misses her ' + i, at: i }] }));
+    await P.readIntoState(chat, [{ id: 'a' + i, at: i, text: 'x' }]);
+  }
+  const list = P.castByLastScene(chat);
+  assert(/^- Hana: last proper scene in reply 1 \(19 replies ago\)\. Hana towards Jacek: feelings: his girlfriend, adores him \| Jacek towards Hana: thinks: misses her 20/.test(list), list);
+  assert(/- Mira: last proper scene in reply 20/.test(list.split('\n')[1]), list);
+  assert(!/- Jacek:/.test(list), 'the central character is not listed');
+});
+
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----
 const viewsSrc = src.slice(src.indexOf('  const STATE_LABEL = {'), src.indexOf('  // A story from the old version: waiting for its rebuild.'));
 function fakeDom() {
@@ -657,11 +675,11 @@ function fakeDom() {
   return { createElement: mk };
 }
 const V = new Function('stub', 'document', core + `
-  const { busy, toast, saveChat, renderPanel, prompt, confirm, ago, fetchMessages, storyReplies, stateView, directorSignals, centralChar, MEM_BLOCK_RE } = stub;
+  const { busy, toast, saveChat, renderPanel, prompt, confirm, ago, fetchMessages, storyReplies, stateView, directorSignals, centralChar, castByLastScene, MEM_BLOCK_RE } = stub;
   const callLLM = (...a) => stub.callLLM(...a);
   function el(tag, attrs, ...kids) { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs || {})) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v != null && v !== false) e.setAttribute(k, v); } for (const kid of kids.flat()) if (kid != null) e.append(kid); return e; }
   ` + viewsSrc + '\nreturn { writeMeanwhile, meanwhileView, meanwhileNote, meanwhileList, stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
-const vstub = { ago: () => 'just now', MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, storyReplies: (...a) => P.storyReplies(...a), stateView: (...a) => P.stateView(...a), directorSignals: (...a) => P.directorSignals(...a), centralChar: (...a) => P.centralChar(...a),
+const vstub = { ago: () => 'just now', MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, storyReplies: (...a) => P.storyReplies(...a), stateView: (...a) => P.stateView(...a), directorSignals: (...a) => P.directorSignals(...a), centralChar: (...a) => P.centralChar(...a), castByLastScene: (...a) => P.castByLastScene(...a),
   fetchMessages: async () => vstub.msgs, msgs: [], asked: [], llm: [], callLLM: async (system, user) => { vstub.asked.push(user); return vstub.llm.shift(); }, busy: {}, toasts: [], toast: (m) => vstub.toasts.push(m), saveChat: async () => {}, renderPanel: () => {}, answers: [], prompt: () => vstub.answers.shift(), confirm: () => true };
 const VV = V(vstub, fakeDom());
 const viewChat = () => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.7.1
+// @version      4.7.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1996,6 +1996,38 @@
       if (c.op === 'addChar' && c.id) note(c.id, c.at);
     }
     return seen;
+  }
+  // When each character last had a proper scene of their own: somewhere doing something, in an
+  // important moment, or showing their own feelings — not when others only mention them.
+  function lastScene(chat) {
+    const at = {};
+    const s = chat.state;
+    const note = (id, n) => { if (s.chars[id] && n > (at[id] || 0)) at[id] = n; };
+    for (const c of chat.stateLog || []) {
+      if (c.op === 'set' && NOW_FIELDS.includes(c.field)) note(c.char, c.at);
+      if (c.op === 'view') note(c.from, c.at);
+      if (c.op === 'moment') for (const w of c.who || []) note(w, c.at);
+      if (c.op === 'addChar' && c.id) note(c.id, c.at);
+    }
+    return at;
+  }
+  // Everyone (but the central character) with their last proper scene and how they and the central
+  // character see each other, for the keeper to tell who the romantic interests are.
+  function castByLastScene(chat) {
+    const s = chat.state;
+    const me = centralChar(chat);
+    const at = lastScene(chat);
+    const now = chat.log.length;
+    const both = (c) => {
+      const out = [];
+      if (me && c.views[me]) out.push(c.name + ' towards ' + s.chars[me].name + ': ' + Object.entries(c.views[me]).map(([p, x]) => p + ': ' + x.text).join('; '));
+      if (me && s.chars[me].views[c.id]) out.push(s.chars[me].name + ' towards ' + c.name + ': ' + Object.entries(s.chars[me].views[c.id]).map(([p, x]) => p + ': ' + x.text).join('; '));
+      const b = me && s.bonds[bondKey(c.id, me)];
+      if (b && b.stands) out.push('where they stand: ' + b.stands.text);
+      return out.join(' | ');
+    };
+    return Object.values(s.chars).filter((c) => c.kind === 'person' && c.id !== me).sort((a, b) => (at[a.id] || 0) - (at[b.id] || 0))
+      .map((c) => '- ' + c.name + ': last proper scene in reply ' + (at[c.id] || '?') + ' (' + (now - (at[c.id] || 0)) + ' replies ago)' + (both(c) ? '. ' + both(c) : '')).join('\n');
   }
   // The story's central character: the one the most changes are about (usually the user's).
   function centralChar(chat) {
@@ -8630,8 +8662,8 @@
     return [
       'You help the user of a long interactive story. They are about to write their next message and want to know what the characters IN the current scene would do next, and what the OTHER characters are doing right now, off-screen, so they can bring it into the story.',
       'You get the story state, what the story manager noticed (who has been away and for how long, what is open), and the current scene (the latest replies).',
-      'For each character IN the current scene (not the user\'s own character): what they would do or say next, in one or two sentences — their reaction to what just happened and to the user\'s newest message if there is one, what they want from this moment, and how they would act on it, in a way that fits who they are.',
-      'For each character who matters and is NOT in the current scene, write what they are doing right now, in one or two sentences, in a way that fits who they are: their personality, their mood, what they want, how they feel about the user\'s character, how long they have been away, what is open between them, and the time of day.',
+      'First, EVERY character IN the current scene (not the user\'s own character): what they would do or say next, in one or two sentences — their reaction to what just happened and to the user\'s newest message if there is one, what they want from this moment, and how they would act on it, in a way that fits who they are.',
+      'Then the OTHERS: exactly the 3 characters who are romantic interests of the user\'s character (girlfriends, boyfriends, partners, spouses, lovers, love interests — judge from the relationships given) and are NOT in the current scene, choosing those whose last proper scene is the longest ago (the CAST list gives it). Fewer if there are fewer. For each, write what they are doing right now, in one or two sentences, in a way that fits who they are: their personality, their mood, what they want, how they feel about the user\'s character, how long they have been away, what is open between them, and the time of day.',
       '- Make it concrete and alive: where they are, what they are up to, what is on their mind — and whether they are about to act (call, text, show up, plan something).',
       '- Someone affectionate and easily jealous who has not seen him for a while is not calmly reading a book: she is restless, checking her phone, maybe on her way.',
       '- Only from what the state and the scene say. Never invent big new facts, never decide what the user\'s character does, says or feels.',
@@ -8646,7 +8678,9 @@
     // A message of the user's after the newest reply: written but not answered yet.
     const lastReply = msgs.map((m) => m.role).lastIndexOf('assistant');
     const lastUser = msgs.slice(lastReply + 1).reverse().find((m) => m.role === 'user');
-    const user = 'THE STORY STATE:\n<<<\n' + stateView(chat) + '\n>>>\n\nWHAT THE STORY MANAGER NOTICED:\n<<<\n' + (directorSignals(chat) || '(nothing in particular)') + '\n>>>\n\n' +
+    const user = 'THE STORY STATE:\n<<<\n' + stateView(chat) + '\n>>>\n\n' +
+      'THE CAST, LONGEST WITHOUT A PROPER SCENE FIRST (and how each and the user\'s character see each other):\n<<<\n' + (castByLastScene(chat) || '(nobody yet)') + '\n>>>\n\n' +
+      'WHAT ELSE THE STORY MANAGER NOTICED:\n<<<\n' + (directorSignals(chat) || '(nothing in particular)') + '\n>>>\n\n' +
       ((chat.pinned || '').trim() ? 'THE USER\'S INSTRUCTIONS FOR THE STORY (follow them):\n<<<\n' + chat.pinned.trim() + '\n>>>\n\n' : '') +
       'THE CURRENT SCENE (the latest replies):\n<<<\n' + (scene || '(not available)') + (lastUser ? '\n\nTHE USER\'S NEWEST MESSAGE (not answered yet):\n' + String(lastUser.text || '').replace(MEM_BLOCK_RE, '').trim() : '') + '\n>>>\n\n' +
       (centralChar(chat) && chat.state.chars[centralChar(chat)] ? 'The user\'s own character is most likely ' + chat.state.chars[centralChar(chat)].name + ' (leave them to the user).\n\n' : '') + 'What would the characters in the scene do next, and what are the others doing right now?';
@@ -8683,7 +8717,7 @@
           el('div', { class: 'hint' }, 'As of reply ' + m.at + ' (' + ago(m.when) + ')' + (m.at < chat.log.length ? ' — the story has moved on since; ask again for the newest.' : '')),
           (m.inScene || []).length ? el('label', {}, 'In the scene — what they would do next') : null,
           ...(m.inScene || []).map((x) => el('div', { class: 'row' }, el('span', {}, el('b', {}, x.name + ': '), x.next + ' '), tiny('Copy', 'Copy this line', () => copyText(x.name + ' — ' + x.next)))),
-          m.others.length ? el('label', {}, 'Meanwhile — everyone else right now') : null,
+          m.others.length ? el('label', {}, 'Meanwhile — the romantic interests longest without a scene') : null,
           ...m.others.map((x) => el('div', { class: 'row' }, el('span', {}, el('b', {}, x.name + ': '), x.doing + ' '), tiny('Copy', 'Copy this line', () => copyText(x.name + ' — ' + x.doing)))),
           m.breakIn ? el('div', { class: 'row' }, el('span', {}, el('b', {}, 'Could break in now: '), m.breakIn + ' '), tiny('Copy', 'Copy this', () => copyText(m.breakIn))) : null,
           el('div', { class: 'btns' }, tiny('Copy as one note', 'A note for the story AI, to paste at the end of your message', () => copyText(meanwhileNote(m))), tiny('Copy the list', 'All of it as a list', () => copyText(meanwhileList(m)))),

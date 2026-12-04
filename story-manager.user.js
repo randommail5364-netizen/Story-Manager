@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.7.4
+// @version      4.7.5
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1178,7 +1178,10 @@
         if (c.kind === 'thread') {
           const a = s.threads[c.from], b = s.threads[c.into];
           if (!a || !b || a === b) return 'no such pair of threads';
-          if (a.owners.slice().sort().join() !== b.owners.slice().sort().join()) return 'two people\'s separate threads are never merged';
+          // The same plan of the same people — or of a group that includes the other's people (Ana's plan
+          // and Ana and Bo's plan for the same thing). Threads of different people stay separate.
+          const inA = (x) => a.owners.includes(x), inB = (x) => b.owners.includes(x);
+          if (!a.owners.every(inB) && !b.owners.every(inA)) return 'two people\'s separate threads are never merged';
           return '';
         }
         if (c.kind === 'char') {
@@ -1303,6 +1306,7 @@
         if (c.kind === 'thread') {
           const a = s.threads[c.from], b = s.threads[c.into];
           b.steps = b.steps.concat(a.steps).sort((x, y) => x.at - y.at);
+          b.owners = [...new Set(b.owners.concat(a.owners))];
           b.openedAt = Math.min(a.openedAt, b.openedAt);
           (b.mergedFrom || (b.mergedFrom = [])).push(c.from);
           delete s.threads[c.from];
@@ -1379,6 +1383,12 @@
     }
     // Trust, feelings, what one thinks or intends belong to one side: on a bond they are A's view of B.
     if (c.op === 'bond' && VIEW_PARTS.has(c.part)) { c.op = 'view'; c.from = c.a; c.to = c.b; delete c.a; delete c.b; }
+    // (Safety net — the instructions say new traits go in "text": an unknown item id with no text is
+    // the trait in those words, "likes-being-cooked-for" → "likes being cooked for".)
+    if (c.op === 'note' && c.item && !c.text && s.chars[c.char] && !((s.chars[c.char].fields[c.field] || []).some((i) => i.id === c.item && !i.retired))) {
+      c.text = String(c.item).replace(/-\d+$/, '').replace(/[-_]+/g, ' ').trim();
+      delete c.item;
+    }
     // "note" on a one-value field is a "set", and "set" on a list is a "note".
     if (c.op === 'note' && SINGLE_FIELDS.has(c.field) && !c.item) c.op = 'set';
     else if (c.op === 'set' && c.field && CHAR_FIELDS.has(c.field) && !SINGLE_FIELDS.has(c.field)) c.op = 'note';
@@ -1573,7 +1583,7 @@
       '- {"op":"bond","a":"mira","b":"ren","part":"history|stands","text":"..."}  history: a key moment between them; stands: where things stand between them now.',
       '- {"op":"addGroup","id":"band","name":"The Band","members":["mira","ren"]}, {"op":"group","group":"band","part":"dynamic|roles|agreements|tensions|plans","text":"..."}, {"op":"join"|"leave","group":"band","char":"ren"}',
       '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","text":"what they want or promised, with any day/time"}',
-      '- {"op":"step","thread":"lantern-trip","text":"progress made"}',
+      '- {"op":"step","thread":"lantern-trip","text":"progress made"}  only for an existing thread, named by its id. What simply happens in a scene is not a step (it goes in the reply\'s note, or a moment if it matters).',
       '- {"op":"status","thread":"lantern-trip","status":"active|waiting|done|failed|cancelled","how":"...","quote":"exact words from that reply"}  done/failed/cancelled ONLY when it really happened (type "event"), with a quote copied exactly from the reply.',
       '- {"op":"addSecret","id":"the-letter","owner":"mira","knowers":["ren"],"text":"..."}  (knowers: the others who already know it, e.g. who was there), {"op":"knows","secret":"the-letter","who":"ren","kind":"knows|suspects|believes","how":"...","quote":"exact words","belief":"what they wrongly believe (for believes)"}  "knows" needs a quote.',
       '- {"op":"moment","id":"the-fight","who":["mira","ren"],"level":"major|minor|routine","text":"what happened","impact":"how it hit them","consequence":"what it changed"}  important events only.',
@@ -1666,6 +1676,7 @@
   const STRICT_NOTE = [
     '',
     'You answer through the record_changes tool. Every change has every field; leave the ones a change does not use empty ("" or []).',
+    '"item" is ONLY the id of a trait already in the state that another reply shows again; anything new goes in "text" (with "item" empty). A "step" must name an existing "thread".',
     'In that format: "people" holds the owners of a thread, the members of a group, or who is in a moment; "char" is the one character a change is about',
     '(for "knows": who knows; for "addSecret": whose secret; for "view": "char" is who feels it and "to" is about whom; for "bond": "char" and "to" are the two;',
     'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"; for "addSecret": "char" is whose secret it is and "people" everyone else who already knows it, e.g. the others who were there). For "merge" give "kind" ("thread" or "char"), "from" (the duplicate) and "into" (the one to keep); leave "to" empty.',

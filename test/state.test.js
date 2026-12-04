@@ -331,6 +331,21 @@ test('dropping where/feeling: the current value is no longer true', () => {
   assert(!c.state.chars.ren.fields.where.some((i) => !i.retired));
 });
 
+test('the same plan of a group that includes the other\'s people merges (owners joined); different people\'s plans stay separate; a new trait written only as an id is read as its words', () => {
+  const c = story(['a', 'b', 'c']);
+  c.apply(cast('Ana', 'Bo', 'Cy').concat([
+    { op: 'addThread', id: 'visit', owners: ['ana'], text: 'see his place', at: 1 },
+    { op: 'addThread', id: 'visit-both', owners: ['ana', 'bo'], text: 'see his place soon', at: 2 },
+    { op: 'addThread', id: 'cy-visit', owners: ['cy'], text: 'see his place', at: 2 }]));
+  let r = c.apply([{ op: 'merge', kind: 'thread', from: 'visit', into: 'visit-both', at: 3 }]);
+  assert.strictEqual(r.accepted.length, 1, why(r));
+  assert.deepStrictEqual(c.state.threads['visit-both'].owners.sort(), ['ana', 'bo']);
+  assert(/never merged/.test(why(c.apply([{ op: 'merge', kind: 'thread', from: 'cy-visit', into: 'visit-both', at: 3 }]))));
+  r = c.apply([{ op: 'note', char: 'ana', field: 'likes', item: 'likes-being-cooked-for', at: 3 }]);
+  assert.strictEqual(r.accepted.length, 1, why(r));
+  assert.strictEqual(c.state.chars.ana.fields.likes[0].text, 'likes being cooked for');
+});
+
 test('naming a new trait (its ID and text) adds it', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));

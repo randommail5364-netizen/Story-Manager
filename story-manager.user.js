@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.6.0
+// @version      4.7.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -7976,7 +7976,7 @@
     // Only the open sub-tab is drawn (a long story has a lot of text); switching tabs keeps edits.
     const showTab = (k) => memTab === k || allMemTabs;
     // The State tabs' contents, drawn the first time each is opened.
-    const stateBoxes = stateMode(chat) ? { people: el('div'), threads: el('div'), changes: el('div') } : {};
+    const stateBoxes = stateMode(chat) ? { people: el('div'), threads: el('div'), changes: el('div'), meanwhile: el('div') } : {};
     const editors = [];
     const chapterEds = [];
     const chapterBox = el('div', {}), entryBox = el('div', {}), secretsBox = el('div', {});
@@ -7984,7 +7984,7 @@
     const buildTab = (k) => {
       if (built[k]) return;
       built[k] = true;
-      if (stateBoxes[k]) { stateBoxes[k].replaceChildren(k === 'people' ? stateCharactersView(chat) : k === 'threads' ? stateThreadsView(chat) : stateChangesView(chat)); return; }
+      if (stateBoxes[k]) { stateBoxes[k].replaceChildren(k === 'people' ? stateCharactersView(chat) : k === 'threads' ? stateThreadsView(chat) : k === 'meanwhile' ? meanwhileView(chat) : stateChangesView(chat)); return; }
       if (k === 'chapters') { chat.chapters.forEach((c, i) => chapterEds.push(chapterEditor(c, i, chat))); chapterBox.replaceChildren(...chapterEds.map((ed) => ed.node)); }
       if (k === 'characters') {
         chat.entries.forEach((e) => editors.push(factsMode(chat) ? factsEntryView(chat, e) : entryEditor(chat, e)));
@@ -7994,7 +7994,7 @@
     };
     if (showTab('chapters')) buildTab('chapters');
     if (showTab('characters')) buildTab('characters');
-    for (const k of ['people', 'threads', 'changes']) if (stateMode(chat) && showTab(k)) buildTab(k);
+    for (const k of ['people', 'threads', 'changes', 'meanwhile']) if (stateMode(chat) && showTab(k)) buildTab(k);
 
     const save = async (quiet) => {
       const snap = snapshot(chat);
@@ -8247,7 +8247,7 @@
       (() => {
         const st = chat.state || {};
         const views = stateMode(chat)
-          ? [['story', '📖 Story'], ['people', '👥 Characters (' + Object.keys(st.chars || {}).length + ')'], ['threads', '🧵 Threads (' + Object.values(st.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status)).length + ')'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['changes', '🕘 Changes']]
+          ? [['story', '📖 Story'], ['people', '👥 Characters (' + Object.keys(st.chars || {}).length + ')'], ['threads', '🧵 Threads (' + Object.values(st.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status)).length + ')'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['changes', '🕘 Changes'], ['meanwhile', '🎬 Meanwhile']]
           : [['story', '📖 Story'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['characters', '👥 Characters (' + chat.entries.length + ')']];
         if (!views.some(([k]) => k === memTab)) memTab = 'story';
         const bar = el('nav', { class: 'subtabs' }, ...views.map(([k, label]) => el('button', { class: memTab === k ? 'on' : '', onclick: (ev) => {
@@ -8619,6 +8619,71 @@
         });
         return d;
       }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // "Meanwhile": when the user asks, what the characters not in the current scene are doing right
+  // now, and one thing that could break into the scene — to copy into the next message. Its own
+  // thing (separate from the automatic ideas); nothing of it is recorded in the state.
+  // ---------------------------------------------------------------------------
+  function meanwhileSystem() {
+    return [
+      'You help the user of a long interactive story. They are about to write their next message and want to know what the OTHER characters are doing right now, off-screen, so they can bring it into the story.',
+      'You get the story state, what the story manager noticed (who has been away and for how long, what is open), and the current scene (the latest replies).',
+      'For each character who matters and is NOT in the current scene, write what they are doing right now, in one or two sentences, in a way that fits who they are: their personality, their mood, what they want, how they feel about the user\'s character, how long they have been away, what is open between them, and the time of day.',
+      '- Make it concrete and alive: where they are, what they are up to, what is on their mind — and whether they are about to act (call, text, show up, plan something).',
+      '- Someone affectionate and easily jealous who has not seen him for a while is not calmly reading a book: she is restless, checking her phone, maybe on her way.',
+      '- Only from what the state and the scene say. Never invent big new facts, never decide what the user\'s character does, says or feels.',
+      '- Then ONE thing that could break into the current scene now (a call, a text, someone arriving, news), and who it comes from.',
+      'Answer with JSON only: {"others":[{"name":"Hana","doing":"..."}],"breakIn":"..."}',
+    ].join('\n');
+  }
+  async function writeMeanwhile(chat) {
+    const msgs = await fetchMessages(chat.id, { mode: 'latest' });
+    const replies = storyReplies(chat, msgs).slice(-3);
+    const scene = replies.map((r) => (r.prompt ? 'THE USER WROTE: ' + r.prompt + '\n\n' : '') + 'THE STORY:\n' + r.text.slice(-6000)).join('\n\n---\n\n');
+    // A message of the user's after the newest reply: written but not answered yet.
+    const lastReply = msgs.map((m) => m.role).lastIndexOf('assistant');
+    const lastUser = msgs.slice(lastReply + 1).reverse().find((m) => m.role === 'user');
+    const user = 'THE STORY STATE:\n<<<\n' + stateView(chat) + '\n>>>\n\nWHAT THE STORY MANAGER NOTICED:\n<<<\n' + (directorSignals(chat) || '(nothing in particular)') + '\n>>>\n\n' +
+      ((chat.pinned || '').trim() ? 'THE USER\'S INSTRUCTIONS FOR THE STORY (follow them):\n<<<\n' + chat.pinned.trim() + '\n>>>\n\n' : '') +
+      'THE CURRENT SCENE (the latest replies):\n<<<\n' + (scene || '(not available)') + (lastUser ? '\n\nTHE USER\'S NEWEST MESSAGE (not answered yet):\n' + String(lastUser.text || '').replace(MEM_BLOCK_RE, '').trim() : '') + '\n>>>\n\nWhat are the others doing right now?';
+    const out = await callLLM(meanwhileSystem(), user, 0, { json: true });
+    const t = String(out || '');
+    const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1));
+    const others = (Array.isArray(j.others) ? j.others : []).map((x) => ({ name: String(x.name || '').trim(), doing: String(x.doing || '').trim() })).filter((x) => x.name && x.doing);
+    if (!others.length && !j.breakIn) throw new Error('the keeper gave no answer');
+    chat.meanwhile = { when: Date.now(), at: chat.log.length, others, breakIn: String(j.breakIn || '').trim() };
+    return chat.meanwhile;
+  }
+  // The answer as text to paste: the whole list, or one note for the story AI.
+  const meanwhileList = (m) => m.others.map((x) => x.name + ': ' + x.doing).join('\n') + (m.breakIn ? '\nCould break in now: ' + m.breakIn : '');
+  const meanwhileNote = (m) => '(Meanwhile: ' + m.others.map((x) => x.name + ' — ' + x.doing.replace(/\.$/, '')).join('; ') + '.' + (m.breakIn ? ' ' + m.breakIn : '') + ')';
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); toast('Copied — paste it into your next message'); }
+    catch (e) { prompt('Copy this:', text); }
+  }
+  function meanwhileView(chat) {
+    const box = el('div');
+    const draw = () => {
+      const m = chat.meanwhile;
+      box.replaceChildren(
+        el('div', { class: 'hint' }, 'What the characters who are not in the current scene are doing right now — to bring into your next message. One keeper request each time. Nothing here is recorded until it happens in the story.'),
+        el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: async () => {
+          if (busy[chat.id]) { toast('The story is being updated right now — try again in a moment'); return; }
+          box.replaceChildren(el('div', { class: 'hint' }, 'Asking what everyone is up to…'));
+          try { await writeMeanwhile(chat); await saveChat(chat); } catch (e) { toast('Could not ask: ' + (e.message || e), true); }
+          draw();
+        } }, m ? '↻ Ask again' : '🎬 What are the others doing?')),
+        ...(m ? [
+          el('div', { class: 'hint' }, 'As of reply ' + m.at + ' (' + ago(m.when) + ')' + (m.at < chat.log.length ? ' — the story has moved on since; ask again for the newest.' : '')),
+          ...m.others.map((x) => el('div', { class: 'row' }, el('span', {}, el('b', {}, x.name + ': '), x.doing + ' '), tiny('Copy', 'Copy this line', () => copyText(x.name + ' — ' + x.doing)))),
+          m.breakIn ? el('div', { class: 'row' }, el('span', {}, el('b', {}, 'Could break in now: '), m.breakIn + ' '), tiny('Copy', 'Copy this', () => copyText(m.breakIn))) : null,
+          el('div', { class: 'btns' }, tiny('Copy as one note', 'A note for the story AI, to paste at the end of your message', () => copyText(meanwhileNote(m))), tiny('Copy the list', 'All of it as a list', () => copyText(meanwhileList(m)))),
+        ] : []));
+    };
+    draw();
+    return box;
   }
 
   // A story from the old version: waiting for its rebuild.

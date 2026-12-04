@@ -657,10 +657,12 @@ function fakeDom() {
   return { createElement: mk };
 }
 const V = new Function('stub', 'document', core + `
-  const { busy, toast, saveChat, renderPanel, prompt, confirm } = stub;
+  const { busy, toast, saveChat, renderPanel, prompt, confirm, ago, fetchMessages, storyReplies, stateView, directorSignals, MEM_BLOCK_RE } = stub;
+  const callLLM = (...a) => stub.callLLM(...a);
   function el(tag, attrs, ...kids) { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs || {})) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v != null && v !== false) e.setAttribute(k, v); } for (const kid of kids.flat()) if (kid != null) e.append(kid); return e; }
-  ` + viewsSrc + '\nreturn { stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
-const vstub = { busy: {}, toasts: [], toast: (m) => vstub.toasts.push(m), saveChat: async () => {}, renderPanel: () => {}, answers: [], prompt: () => vstub.answers.shift(), confirm: () => true };
+  ` + viewsSrc + '\nreturn { writeMeanwhile, meanwhileView, meanwhileNote, meanwhileList, stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
+const vstub = { ago: () => 'just now', MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, storyReplies: (...a) => P.storyReplies(...a), stateView: (...a) => P.stateView(...a), directorSignals: (...a) => P.directorSignals(...a),
+  fetchMessages: async () => vstub.msgs, msgs: [], asked: [], llm: [], callLLM: async (system, user) => { vstub.asked.push(user); return vstub.llm.shift(); }, busy: {}, toasts: [], toast: (m) => vstub.toasts.push(m), saveChat: async () => {}, renderPanel: () => {}, answers: [], prompt: () => vstub.answers.shift(), confirm: () => true };
 const VV = V(vstub, fakeDom());
 const viewChat = () => {
   const chat = { state: VV.emptyState(), stateLog: [], log: [{ id: 'a1', at: 1, run: 'r1' }, { id: 'a2', at: 2, run: 'r1' }], processedIds: ['a1', 'a2'], statePortraits: {} };
@@ -716,6 +718,22 @@ test2('panel: rules are added and removed by hand only; a locked line is never c
   await find(ren, (n) => n.tag === 'button' && /Lock/.test(n.attrs.title || '')).listeners.click[0]();
   const r = VV.applyChanges(chat.state, [{ op: 'note', char: 'ren', field: 'likes', item: chat.state.chars.ren.fields.likes[0].id, text: 'coffee', at: 3 }, { op: 'drop', char: 'ren', field: 'likes', item: chat.state.chars.ren.fields.likes[0].id, at: 3 }], { maxAt: 3 });
   assert(r.rejected.some(([, w]) => /locked/.test(w)), JSON.stringify(r.rejected));
+});
+
+test2('Meanwhile: asks with the current scene, the state and who is away; the answer can be copied as a list or one note; nothing is recorded', async () => {
+  const chat = viewChat();
+  chat.id = 'c1';
+  vstub.msgs = [{ id: 'u1', role: 'user', text: 'I wave.' }, { id: 'a1', role: 'assistant', text: 'Mira waves back at the café.' }, { id: 'u2', role: 'user', text: 'I order coffee.' }];
+  vstub.llm.push(JSON.stringify({ others: [{ name: 'Hana', doing: 'Restless at home, checking her phone; about to call.' }], breakIn: 'Hana calls.' }));
+  const before = JSON.stringify(chat.state);
+  const m = await VV.writeMeanwhile(chat);
+  const asked = vstub.asked[vstub.asked.length - 1];
+  assert(/THE CURRENT SCENE[\s\S]*Mira waves back at the café/.test(asked) && /NEWEST MESSAGE \(not answered yet\):\nI order coffee\./.test(asked) && /THE STORY STATE/.test(asked), asked);
+  assert.strictEqual(JSON.stringify(chat.state), before, 'nothing goes into the state');
+  assert.strictEqual(VV.meanwhileNote(m), '(Meanwhile: Hana — Restless at home, checking her phone; about to call. Hana calls.)');
+  assert.strictEqual(VV.meanwhileList(m), 'Hana: Restless at home, checking her phone; about to call.\nCould break in now: Hana calls.');
+  const v = VV.meanwhileView(chat);
+  assert(/Hana:\s+Restless at home/.test(v.text) && /Copy as one note/.test(v.text), v.text);
 });
 
 test2('your edits survive a rewind to before them (unless what they are about is gone)', () => {

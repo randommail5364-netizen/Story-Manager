@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.9.0
+// @version      4.10.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1157,7 +1157,7 @@
         if (kind === 'knows') {
           if (!event && by !== 'user') return 'knowing needs something that happened';
           if (!quoteOk()) return c.quote ? 'the quote is not in that reply' : 'no quote from the reply';
-          if ((sec.knows[c.who] || {}).kind === 'knows') return 'already knows';
+          if ((sec.knows[c.who] || {}).kind === 'knows' && by !== 'user') return 'already knows';
         }
         return '';
       }
@@ -1193,6 +1193,14 @@
       case 'rule':
         if (by !== 'user') return 'only you set rules';
         return String(c.text || '').trim() ? '' : 'no text';
+      case 'secretText':
+        if (by !== 'user') return 'only you reword a secret';
+        return s.secrets[c.secret] && String(c.text || '').trim() ? '' : 'no such secret or no text';
+      case 'unknow':
+        if (by !== 'user') return 'only you take someone off a secret';
+        if (!s.secrets[c.secret]) return 'no such secret';
+        if (s.secrets[c.secret].owner === c.who) return 'it is their own secret';
+        return s.secrets[c.secret].knows[c.who] ? '' : 'they are not listed';
       case 'romance':
         if (!ch(c.char)) return 'no such character';
         return by !== 'user' && s.chars[c.char].romanceBy === 'user' ? 'you set this yourself' : '';
@@ -1295,8 +1303,8 @@
       case 'knows': {
         const kind = c.kind || 'knows';
         const sec = s.secrets[c.secret];
-        // Knowing is not undone by a later suspicion or false belief.
-        if ((sec.knows[c.who] || {}).kind === 'knows' && kind !== 'knows') return c.secret;
+        // Knowing is not undone by a later suspicion or false belief (unless the user says so).
+        if ((sec.knows[c.who] || {}).kind === 'knows' && kind !== 'knows' && by !== 'user') return c.secret;
         sec.knows[c.who] = { kind, at: c.at, how: String(c.how || ''), belief: kind === 'believes' ? String(c.belief || '') : undefined };
         return c.secret;
       }
@@ -1346,6 +1354,8 @@
         return c.char;
       }
       case 'mc': s.mc = { id: c.char, by }; return c.char;
+      case 'secretText': s.secrets[c.secret].text = String(c.text); s.secrets[c.secret].by = 'user'; return c.secret;
+      case 'unknow': delete s.secrets[c.secret].knows[c.who]; return c.secret;
       case 'retext': { const t = s.threads[c.thread]; t.text = String(c.text); mark(t); return c.thread; }
       default: throw new Error('unknown change ' + c.op);
     }
@@ -1751,7 +1761,7 @@
     const { r, ans, run } = await askChanges(chat, stateSystem(), user, items, slot);
     for (const it of items) {
       const note = ans.notes.find((x) => Number(x.reply) === it.at);
-      chat.log.push(Object.assign({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run }, SM_VERSION ? { v: SM_VERSION } : {}));
+      chat.log.push(Object.assign({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run, len: (it.prompt || '').length + it.text.length }, SM_VERSION ? { v: SM_VERSION } : {}));
     }
     reportChanges(chat, first === last ? 'reply ' + first : 'replies ' + first + '–' + last, r);
     return r;
@@ -1809,6 +1819,24 @@
   // against the whole state and fixes it: adds what was missed, merges duplicates, updates what
   // is out of date, makes long-quiet threads waiting. Closing still needs a quote from those replies.
   const REVIEW_EVERY = 25;
+  // Pacing by amount of story, not only by number of replies (a reply stretched with "keep going"
+  // can hold as much as ten ordinary ones): whichever comes first.
+  const CHAPTER_CHARS = 40000;      // a chapter: chapterSize() replies, or this much text
+  const REVIEW_CHARS = 150000;      // a review: REVIEW_EVERY replies, or this much text
+  const REVIEW_REQUEST_CHARS = 120000; // one review request reads at most this much (more is split)
+  const DIRECTOR_CHARS = 60000;     // new ideas: DIRECTOR_EVERY replies, or this much text
+  const REPLY_GUESS = 5000;         // a reply read by an older version (its length not recorded)
+  const replyLen = (e) => e.len || REPLY_GUESS;
+  // The first reply (after `after`) at which `count` replies or `chars` characters are reached; 0 if not yet.
+  function paceDue(chat, after, count, chars) {
+    let n = 0, size = 0;
+    for (const e of chat.log) {
+      if (e.at <= after) continue;
+      n++; size += replyLen(e);
+      if (n >= count || size >= chars) return e.at;
+    }
+    return 0;
+  }
   function reviewSystem() {
     return stateSystem() + '\n\n' + [
       'THIS REQUEST IS A REVIEW, not new replies. You get the whole state, the story so far by chapter, and the original text of the replies since the last review.',
@@ -1821,19 +1849,29 @@
       'Every change\'s "at" is the reply (from these) that shows it. Only changes; "notes" stays empty. If nothing needs fixing, answer with no changes.',
     ].join('\n');
   }
-  async function reviewState(chat, raw, upto) {
-    const from = Math.max(1, upto - REVIEW_EVERY + 1);
-    const items = chat.log.filter((e) => e.at >= from && e.at <= upto).map((e) => {
+  async function reviewState(chat, raw, upto, from) {
+    from = from || Math.max(1, upto - REVIEW_EVERY + 1);
+    const all = chat.log.filter((e) => e.at >= from && e.at <= upto).map((e) => {
       const t = raw.get(e.id);
       return { id: e.id, at: e.at, text: t || '(only a note is at hand) ' + e.text, prompt: '' };
     });
-    if (!items.length) return null;
+    if (!all.length) return null;
     const story = chat.chapters.map((c, i) => 'Chapter ' + (i + 1) + ': ' + c.title + '\n' + cleanChapterText(c.short || c.text)).join('\n\n');
-    const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\n' + (story ? 'THE STORY SO FAR, BY CHAPTER:\n<<<\n' + story + '\n>>>\n\n' : '') +
-      'THE REPLIES TO REVIEW (R' + items[0].at + '–R' + upto + '):\n<<<\n' + repliesText(items) + '\n>>>\n\nReview the state against them now.';
-    const { r } = await askChanges(chat, reviewSystem(), user, items);
-    reportChanges(chat, 'review of replies ' + items[0].at + '–' + upto, r);
+    // Too much text for one request: reviewed in parts, in order (each against the state as the parts before left it).
+    const parts = [];
+    let cur = [], size = 0;
+    for (const it of all) { if (cur.length && size + it.text.length > REVIEW_REQUEST_CHARS) { parts.push(cur); cur = []; size = 0; } cur.push(it); size += it.text.length; }
+    if (cur.length) parts.push(cur);
+    let r = null;
+    for (const items of parts) {
+      const last = items[items.length - 1].at;
+      const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\n' + (story ? 'THE STORY SO FAR, BY CHAPTER:\n<<<\n' + story + '\n>>>\n\n' : '') +
+        'THE REPLIES TO REVIEW (R' + items[0].at + '–R' + last + '):\n<<<\n' + repliesText(items) + '\n>>>\n\nReview the state against them now.';
+      ({ r } = await askChanges(chat, reviewSystem(), user, items));
+      reportChanges(chat, 'review of replies ' + items[0].at + '–' + last, r);
+    }
     chat.reviewAt = upto;
+    chat.reviewEnds = (chat.reviewEnds || []).concat(upto);
     return r;
   }
 
@@ -1907,7 +1945,7 @@
     const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
     if (force) {
-      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.statePortraits = {}; chat.directorIdeas = null; chat.rolesAt = null;
+      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.reviewEnds = []; chat.statePortraits = {}; chat.directorIdeas = null; chat.rolesAt = null;
     }
     const done = new Set(chat.log.map((e) => e.id));
     const todo = replies.filter((r) => !done.has(r.id));
@@ -1952,9 +1990,9 @@
         moreChapters();
         if (chapterError) throw chapterError;
         // The review, every REVIEW_EVERY replies (after a rebuild's chunks too).
-        while (chat.log.length - (chat.reviewAt || 0) >= REVIEW_EVERY) {
-          const upto = (chat.reviewAt || 0) + REVIEW_EVERY;
-          await job('check', 'Reviewed the story state against replies ' + (upto - REVIEW_EVERY + 1) + '–' + upto, async () => { const r = await reviewState(chat, raw, upto); return r && r.accepted.length; });
+        for (let upto; (upto = paceDue(chat, chat.reviewAt || 0, REVIEW_EVERY, REVIEW_CHARS));) {
+          const from = (chat.reviewAt || 0) + 1;
+          await job('check', 'Reviewed the story state against replies ' + from + '–' + upto, async () => { const r = await reviewState(chat, raw, upto, from); return r && r.accepted.length; });
           await saveChat(chat);
         }
       }
@@ -1965,7 +2003,10 @@
         try { await job('check', 'Suggested who the main character and the romantic interests are', () => suggestRoles(chat)); await saveChat(chat); } catch (e) { if (e.stopped) throw e; }
       }
       try { await writeStatePortraits(chat, job); } catch (e) { if (e.stopped) throw e; } // (a failed portrait does not stop the update)
-      if ((settings.director || 'lively') !== 'off' && chat.log.length - ((chat.directorIdeas || {}).at || 0) >= DIRECTOR_EVERY) {
+      const lastIdeas = chat.directorIdeas || {};
+      const stallNow = stallSigns(chat);
+      if ((settings.director || 'lively') !== 'off' && (paceDue(chat, lastIdeas.at || 0, DIRECTOR_EVERY, DIRECTOR_CHARS) ||
+          (stallNow.key && stallNow.key !== lastIdeas.stallKey && chat.log.length - (lastIdeas.at || 0) >= 3))) {
         try { await job('update', 'Wrote ideas for what could happen next', () => writeDirectorIdeas(chat)); await saveChat(chat); } catch (e) { if (e.stopped) throw e; }
       }
       await shortenChapters(chat, job);
@@ -1996,8 +2037,11 @@
   async function writeStateChapters(chat, job, raw) {
     for (;;) {
       const ready = chat.log.filter((e) => e.chapter == null);
-      if (ready.length < chapterSize()) return;
-      const items = ready.slice(0, chapterSize());
+      // chapterSize() replies, or fewer when they already hold CHAPTER_CHARS of story.
+      const items = [];
+      let size = 0;
+      for (const e of ready) { items.push(e); size += replyLen(e); if (items.length >= chapterSize() || size >= CHAPTER_CHARS) break; }
+      if (items.length < chapterSize() && size < CHAPTER_CHARS) return;
       checkStop();
       const ch = await job('chapter', 'Wrote chapter ' + (chat.chapters.length + 1) + ' (' + replyRange(chat, items) + ')',
         () => makeChapter(chat, items.map((e) => ({ id: e.id, text: raw.get(e.id) || e.text })), undefined, undefined, 1));
@@ -2018,8 +2062,51 @@
   // of the state; only what then happens in the story is recorded.
   // ---------------------------------------------------------------------------
   const DIRECTOR_EVERY = 10;
-  const DIRECTOR_KINDS = ['missing', 'due', 'comeback', 'consequence', 'complication', 'offscreen', 'surprise'];
-  const GENTLE_KINDS = new Set(['missing', 'due', 'comeback']);
+  const DIRECTOR_KINDS = ['missing', 'due', 'comeback', 'relationship', 'independent', 'payoff', 'consequence', 'complication', 'offscreen', 'world', 'newstory', 'surprise'];
+  // Gentle: small nudges. Lively: also bigger developments.
+  const GENTLE_KINDS = new Set(['missing', 'due', 'comeback', 'relationship', 'independent']);
+  // Signs the story is standing still, from the state (no request). Returns lines, and a key that
+  // changes when the signs do (so a new stall gets new ideas at once, the same one not every reply).
+  const STALL_AFTER = 30;
+  function stallSigns(chat) {
+    const s = chat.state;
+    const now = chat.log.length;
+    const me = centralChar(chat);
+    const name = (id) => (s.chars[id] ? s.chars[id].name : id);
+    const out = [];
+    const keys = [];
+    // Open threads with no progress for a long time.
+    for (const t of Object.values(s.threads)) {
+      if (CLOSED_STATUS.has(t.status)) continue;
+      const last = Math.max(t.openedAt || 0, ...(t.steps || []).map((x) => x.at || 0));
+      if (now - last >= STALL_AFTER) { out.push('- No progress for ' + (now - last) + ' replies: ' + t.text + ' (' + t.owners.map(name).join(', ') + ')'); keys.push('t:' + t.id); }
+    }
+    // The MC and a romantic interest: nothing between them has changed for a long time.
+    if (me) {
+      const lastTouch = {};
+      for (const c of chat.stateLog || []) {
+        const pair = c.op === 'view' ? [c.from, c.to] : c.op === 'bond' ? [c.a, c.b] : c.op === 'moment' ? (c.who || []) : [];
+        if (pair.includes(me)) for (const x of pair) if (x !== me) lastTouch[x] = Math.max(lastTouch[x] || 0, c.at);
+      }
+      for (const c of Object.values(s.chars)) if (c.romance && now - (lastTouch[c.id] || 0) >= STALL_AFTER) { out.push('- ' + c.name + ' and ' + name(me) + ': their relationship has not moved for ' + (now - (lastTouch[c.id] || 0)) + ' replies'); keys.push('r:' + c.id); }
+    }
+    // Side characters who are around but have done nothing of their own lately (they only react).
+    const own = {};
+    for (const c of chat.stateLog || []) {
+      if ((c.op === 'set' && (c.field === 'doing' || c.field === 'wants')) || c.op === 'addThread') for (const x of [c.char].concat(c.owners || [])) if (x) own[x] = Math.max(own[x] || 0, c.at);
+    }
+    const seen = lastSeen(chat);
+    const idle = Object.values(s.chars).filter((c) => c.kind === 'person' && c.id !== me && now - (seen[c.id] || 0) < 10 && now - (own[c.id] || 0) >= 20);
+    if (idle.length >= 2) { out.push('- Around, but doing nothing of their own for 20+ replies (they only react to ' + (me ? name(me) : 'the main character') + '): ' + idle.map((c) => c.name).join(', ')); keys.push('i:' + idle.map((c) => c.id).sort().join(',')); }
+    // The same kind of scene again and again (from the one-line notes of the newest replies).
+    const notes = chat.log.slice(-10).map((e) => new Set(normText(e.text).split(' ').filter((w) => w.length > 3)));
+    if (notes.length >= 8) {
+      let sim = 0, pairs = 0;
+      for (let i = 0; i < notes.length; i++) for (let j = i + 1; j < notes.length; j++) { let n = 0; for (const w of notes[i]) if (notes[j].has(w)) n++; sim += n / Math.max(1, Math.min(notes[i].size, notes[j].size)); pairs++; }
+      if (sim / pairs >= 0.35) { out.push('- The last ' + notes.length + ' replies are much the same kind of scene: ' + chat.log.slice(-3).map((e) => e.text).join(' / ')); keys.push('rep:' + Math.floor(now / 10)); }
+    }
+    return { lines: out, key: keys.sort().join('|') };
+  }
   // When each character last took part in the story (the newest change about them).
   function lastSeen(chat) {
     const seen = {};
@@ -2128,6 +2215,8 @@
     const recent = s.moments.slice(-6);
     if (recent.length) { L.push('', 'RECENT IMPORTANT MOMENTS (may have consequences):'); for (const m of recent) L.push('- (reply ' + m.at + ') ' + m.text + (m.consequence ? '; since then: ' + m.consequence : '')); }
     if (s.world.time) L.push('', 'TIME NOW: ' + s.world.time.text);
+    const stall = stallSigns(chat);
+    if (stall.lines.length) L.push('', 'SIGNS THE STORY IS STANDING STILL (the ideas should answer these):', ...stall.lines);
     return L.join('\n');
   }
   function directorSystem(lively) {
@@ -2135,12 +2224,14 @@
       'You help a long interactive story stay alive: characters have their own lives and things happen without the user asking.',
       'From the story state and the signals given, write 3 to 5 IDEAS for what could happen next, for the story AI to bring in when a scene allows.',
       'Kinds: "missing" (someone not seen for a while comes looking, calls, texts or turns up, in a way that fits who they are — an affectionate, jealous one might come find him and pout; a shy one might text), ' +
-        '"due" (an appointment, deadline or promise that is now due), "comeback" (an old or quiet thread returns)' +
-        (lively ? ', "consequence" (something earlier has an effect now), "complication" (a small obstacle, a misunderstanding, a jealousy flare-up, someone noticing something), "offscreen" (what a character has been doing meanwhile shows), "surprise" (something unexpected that fits the world).' : '.'),
+        '"due" (an appointment, deadline or promise that is now due), "comeback" (an old or quiet thread returns), "relationship" (a relationship naturally moves a step: closer, a tension surfaces, something unsaid is said), "independent" (a side character makes their own decision or acts on their own goal, without waiting for the user\'s character)' +
+        (lively ? ', "payoff" (something set up long ago is resolved or pays off), "consequence" (something earlier has an effect now), "complication" (an obstacle, a misunderstanding, a jealousy flare-up, someone noticing something), "offscreen" (what a character has been doing meanwhile shows), "world" (something happens in the wider world that touches them), "newstory" (the start of a new storyline that fits the world and the characters), "surprise" (something unexpected that fits the world).' : '.'),
+      lively ? '- Lively: include at least one BIG development (a new storyline, a real complication, a payoff), not only small nudges.' : '- Gentle: small, natural nudges only; nothing that changes the story\'s direction.',
+      '- If the signals show the story standing still, answer that first: move the stuck relationship, the neglected thread, the idle characters, or break the repeating pattern.',
       '- Each idea: 1 or 2 sentences, concrete, with names, and why it fits (their traits, how long they have been away, what is open).',
       '- Only from what the state and signals say. Never invent big new facts; never decide what the user\'s character does, says or feels.',
       '- Prefer the people missing longest who would mind most, and things that are due. Vary the kinds.',
-      'Answer with JSON only: {"ideas":[{"kind":"missing","text":"..."}]}',
+      'Answer with JSON only: {"ideas":[{"kind":"missing","text":"...","why":"short reason, e.g. not seen for 30 replies"}]}',
     ].join('\n');
   }
   async function writeDirectorIdeas(chat) {
@@ -2152,9 +2243,9 @@
     checkStop();
     const t = String(out || '');
     const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1));
-    const ideas = (Array.isArray(j.ideas) ? j.ideas : []).map((x) => ({ kind: String(x.kind || '').toLowerCase().trim(), text: String(x.text || '').trim() }))
+    const ideas = (Array.isArray(j.ideas) ? j.ideas : []).map((x) => ({ kind: String(x.kind || '').toLowerCase().trim(), text: String(x.text || '').trim(), why: String(x.why || '').trim() }))
       .filter((x) => x.text && DIRECTOR_KINDS.includes(x.kind) && (mode === 'lively' || GENTLE_KINDS.has(x.kind)));
-    chat.directorIdeas = { at: chat.log.length, ideas };
+    chat.directorIdeas = { at: chat.log.length, ideas, stallKey: stallSigns(chat).key };
     return ideas;
   }
 
@@ -2163,15 +2254,19 @@
   // its history, with no keeper request; the new replies are read as they come.
   function rewindToReply(chat, n) {
     rewindState(chat, n);
-    if ((chat.reviewAt || 0) >= n) chat.reviewAt = Math.max(0, Math.floor((n - 1) / REVIEW_EVERY) * REVIEW_EVERY);
+    // Back to the last review that ended before reply n (the ones after it are done again).
+    chat.reviewEnds = (chat.reviewEnds || []).filter((x) => x < n);
+    if ((chat.reviewAt || 0) >= n) chat.reviewAt = chat.reviewEnds.length ? chat.reviewEnds[chat.reviewEnds.length - 1] : 0;
     // Portraits written from replies that are gone are written again later.
     for (const [id, p] of Object.entries(chat.statePortraits || {})) if ((p.at || 0) >= n) delete chat.statePortraits[id];
     if (chat.directorIdeas && chat.directorIdeas.at >= n) chat.directorIdeas = null; // (written from replies that are gone)
     const gone = new Set(chat.log.filter((e) => e.at >= n).map((e) => e.id));
+    // The first chapter that held a dropped reply (chapters can be of different lengths).
+    const hit = chat.log.filter((e) => e.at >= n && e.chapter != null).map((e) => e.chapter);
     chat.log = chat.log.filter((e) => e.at < n);
     chat.processedIds = chat.processedIds.filter((x) => !gone.has(x));
     // A chapter that held a dropped reply is written again once its replies are back.
-    const firstBad = chat.chapters.findIndex((c, i) => chat.log.filter((e) => e.chapter === i).length < chapterSize());
+    const firstBad = hit.length ? Math.min(...hit) : -1;
     if (firstBad >= 0) {
       chat.chapters = chat.chapters.slice(0, firstBad);
       for (const e of chat.log) if (e.chapter != null && e.chapter >= firstBad) e.chapter = null;
@@ -2205,7 +2300,7 @@
       .sort((a, b) => order[a[1]] - order[b[1]] || ({ major: 0, minor: 1, routine: 2 }[a[0].level] - { major: 0, minor: 1, routine: 2 }[b[0].level]) || a[0].openedAt - b[0].openedAt);
     if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
     const ideas = ((settings.director || 'lively') !== 'off' && chat.directorIdeas && chat.directorIdeas.ideas) || [];
-    if (ideas.length) out.push('## What could happen next\n(Ideas, not events. When a scene allows, bring in one of them naturally — or something like it — so the story moves without waiting for the user. Never force one, never use several at once, never decide what the user\'s character does.)\n' + ideas.map((x) => '- ' + x.text).join('\n'));
+    if (ideas.length) out.push('## What could happen next\n(Ideas, not events. When a scene allows, bring in one of them naturally — or something like it — so the story moves without waiting for the user. Never force one, never use several at once, never decide what the user\'s character does.)\n' + ideas.map((x) => '- ' + x.text + (x.why ? ' (' + x.why + ')' : '')).join('\n'));
     const secrets = Object.values(s.secrets);
     if (secrets.length) {
       out.push('## Who knows what\n(Characters only know the secrets listed for them; never let anyone act on a secret they do not know.)\n' + secrets.map((x) => {
@@ -8672,7 +8767,34 @@
     return el('div', {},
       Object.values(s.threads).length ? null : el('div', { class: 'hint' }, 'No threads yet: goals, promises, appointments and mysteries appear here as the story makes them.'),
       part('active', '▶ Open'), part('waiting', '⏸ Waiting'), part('dormant', '💤 Dormant (not mentioned for a while; still open)'),
-      groups.closed.length ? el('details', { class: 'entrybox' }, el('summary', {}, '✓ Closed (' + groups.closed.length + ')'), ...groups.closed.sort((a, b) => b.closedAt - a.closedAt).map(line)) : null);
+      groups.closed.length ? el('details', { class: 'entrybox' }, el('summary', {}, '✓ Closed (' + groups.closed.length + ')'), ...groups.closed.sort((a, b) => b.closedAt - a.closedAt).map(line)) : null,
+      stateSecretsView(chat));
+  }
+
+  // Secrets: who knows, suspects or wrongly believes each one — fixable by hand (a wrong "who knows"
+  // would let a character act on something they should not know).
+  function stateSecretsView(chat) {
+    const s = chat.state;
+    const name = (id) => (s.chars[id] ? s.chars[id].name : s.groups[id] ? s.groups[id].name : id);
+    const secrets = Object.values(s.secrets);
+    if (!secrets.length) return null;
+    const KIND = { knows: 'knows', suspects: 'suspects', believes: 'wrongly believes' };
+    return el('details', { class: 'entrybox' }, el('summary', {}, '🤫 Secrets (' + secrets.length + ')'),
+      ...secrets.map((x) => el('div', { class: 'entrybox' },
+        el('div', { class: 'row' }, el('span', {}, x.text + ' (' + name(x.owner) + '\'s)' + (x.by === 'user' ? ' ✎' : '') + ' '),
+          tiny('✎', 'Reword', () => { const t = ask('Reword this secret:', x.text); if (t && t !== x.text) userEdit(chat, { op: 'secretText', secret: x.id, text: t }); })),
+        ...Object.entries(x.knows).map(([who, k]) => el('div', { class: 'row' }, el('span', { class: 'hint' }, '• ' + name(who) + ' ' + (KIND[k.kind] || k.kind) + (k.belief ? ': ' + k.belief : '') + (who === x.owner ? ' (theirs)' : '') + ' '),
+          who === x.owner ? null : tiny('✕', 'They do not know this', () => confirm(name(who) + ' does not know/suspect this?') && userEdit(chat, { op: 'unknow', secret: x.id, who })),
+          who === x.owner || k.kind === 'knows' ? null : tiny('→ knows', 'They actually know it', () => userEdit(chat, { op: 'knows', secret: x.id, who, kind: 'knows', how: 'set by you' })))),
+        el('div', { class: 'btns' }, tiny('+ Someone knows…', 'Add who knows or suspects it', () => {
+          const who = ask('Who? (their name)');
+          if (!who) return;
+          const kind = ask('Do they know, suspect or believe something else? (knows / suspects / believes)', 'knows');
+          if (!kind) return;
+          const k = syn('know', kind);
+          const belief = k === 'believes' ? ask('What do they wrongly believe?') : '';
+          userEdit(chat, { op: 'knows', secret: x.id, who, kind: KNOW_KINDS.has(k) ? k : 'knows', how: 'set by you', belief, type: k === 'suspects' ? 'suspicion' : k === 'believes' ? 'belief' : 'event' });
+        })))));
   }
 
   // One change in words, for the Changes tab.
@@ -8698,6 +8820,8 @@
       case 'rule': return 'rule: ' + t(c.text);
       case 'romance': return nm(c.char) + (c.on ? ' marked' : ' no longer marked') + ' as a romantic interest' + (c.by === 'user' ? '' : ' (suggested)');
       case 'mc': return nm(c.char) + ' is the main character' + (c.by === 'user' ? '' : ' (suggested)');
+      case 'secretText': return 'secret ' + c.secret + ' reworded: ' + t(c.text);
+      case 'unknow': return nm(c.who) + ' taken off secret ' + c.secret;
       case 'ruleDrop': return 'rule removed: ' + t(c.text);
       default: return c.op + ' ' + t(c.text || c.name || '');
     }

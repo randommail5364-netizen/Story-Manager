@@ -361,7 +361,7 @@ const pipe = new Function('stub', core + `
   const makeChapter = (...a) => stub.makeChapter(...a);
   const SM_VERSION = '9.9.9';
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -726,6 +726,47 @@ test2('the manager suggests the MC and the romantic interests; you fix them, and
   assert(!chat.state.chars.hana.romance, 'a suggestion the manager no longer makes is taken back (it was only suggested)');
 });
 
+test2('stall signs: a thread with no progress, a romance that has not moved, characters who only react, the same scene again and again', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'jacek', name: 'Jacek', at: 1 }, { op: 'addChar', id: 'hana', name: 'Hana', at: 1 }, { op: 'addChar', id: 'bo', name: 'Bo', at: 1 }, { op: 'addChar', id: 'cy', name: 'Cy', at: 1 },
+    { op: 'addThread', id: 'trip', owners: ['jacek'], kind: 'promise', text: 'take Hana to the sea', at: 1 },
+    { op: 'view', from: 'hana', to: 'jacek', part: 'feelings', text: 'in love', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  chat.state.mc = { id: 'jacek', by: 'user' };
+  chat.state.chars.hana.romance = true;
+  for (let i = 2; i <= 40; i++) {
+    stub.answers.push(JSON.stringify({ notes: [{ reply: i, text: 'They drink coffee at the cafe and talk about work again' }], changes: [
+      { op: 'set', char: 'jacek', field: 'doing', text: 'at the cafe ' + i, at: i }, { op: 'view', from: 'bo', to: 'cy', part: 'thinks', text: 'fine ' + i, at: i }, { op: 'view', from: 'cy', to: 'bo', part: 'thinks', text: 'ok ' + i, at: i }] }));
+    await P.readIntoState(chat, [{ id: 'a' + i, at: i, text: 'x' }]);
+  }
+  const st = P.stallSigns(chat);
+  const text = st.lines.join('\n');
+  assert(/No progress for 39 replies: take Hana to the sea/.test(text), text);
+  assert(/Hana and Jacek: their relationship has not moved for 39 replies/.test(text), text);
+  assert(/doing nothing of their own[\s\S]*Bo, Cy/.test(text), text);
+  assert(/much the same kind of scene/.test(text), text);
+  assert(st.key && /SIGNS THE STORY IS STANDING STILL/.test(P.directorSignals(chat)));
+});
+
+test2('pacing by amount of story: a chapter after 5 replies or 40,000 characters; reviews too big for one request are split', async () => {
+  const chat = newStory();
+  for (let i = 1; i <= 3; i++) chat.log.push({ id: 'b' + i, at: i, text: 'n' + i, folded: true, len: 20000 });
+  assert.strictEqual(P.paceDue(chat, 0, 5, 40000), 2, 'two long replies reach 40,000 characters');
+  const job = async (k, l, fn) => fn();
+  stub.chaptersMade.length = 0;
+  await P.writeStateChapters(chat, job, new Map());
+  assert.strictEqual(chat.chapters.length, 1);
+  assert.deepStrictEqual(stub.chaptersMade[0].items.map((i) => i.id), ['b1', 'b2']);
+  // A review of replies with 300,000 characters of text goes in three requests.
+  const raw = new Map(chat.log.map((e) => [e.id, 'y'.repeat(100000)]));
+  for (let k = 0; k < 3; k++) stub.answers.push(JSON.stringify({ notes: [], changes: [] }));
+  const before = stub.asked.length;
+  await P.reviewState(chat, raw, 3, 1);
+  assert.strictEqual(stub.asked.length - before, 3);
+  assert.deepStrictEqual(chat.reviewEnds, [3]);
+});
+
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----
 const viewsSrc = src.slice(src.indexOf('  const STATE_LABEL = {'), src.indexOf('  // A story from the old version: waiting for its rebuild.'));
 function fakeDom() {
@@ -739,7 +780,7 @@ const V = new Function('stub', 'document', core + `
   const { busy, toast, saveChat, renderPanel, prompt, confirm, ago, fetchMessages, storyReplies, stateView, directorSignals, centralChar, castByLastScene, MEM_BLOCK_RE } = stub;
   const callLLM = (...a) => stub.callLLM(...a);
   function el(tag, attrs, ...kids) { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs || {})) { if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (v != null && v !== false) e.setAttribute(k, v); } for (const kid of kids.flat()) if (kid != null) e.append(kid); return e; }
-  ` + viewsSrc + '\nreturn { writeMeanwhile, meanwhileView, meanwhileNote, meanwhileList, stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
+  ` + viewsSrc + '\nreturn { stateSecretsView, writeMeanwhile, meanwhileView, meanwhileNote, meanwhileList, stateRulesView, stateCharactersView, stateThreadsView, stateChangesView, describeChange, userEdit, emptyState, applyChanges };');
 const vstub = { ago: () => 'just now', MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, storyReplies: (...a) => P.storyReplies(...a), stateView: (...a) => P.stateView(...a), directorSignals: (...a) => P.directorSignals(...a), centralChar: (...a) => P.centralChar(...a), castByLastScene: (...a) => P.castByLastScene(...a),
   fetchMessages: async () => vstub.msgs, msgs: [], asked: [], llm: [], callLLM: async (system, user) => { vstub.asked.push(user); return vstub.llm.shift(); }, busy: {}, toasts: [], toast: (m) => vstub.toasts.push(m), saveChat: async () => {}, renderPanel: () => {}, answers: [], prompt: () => vstub.answers.shift(), confirm: () => true };
 const VV = V(vstub, fakeDom());
@@ -826,6 +867,24 @@ test2('panel: marking a romantic interest by hand; Meanwhile is told to use only
   // The keeper never changes what the user set.
   const r = VV.applyChanges(chat.state, [{ op: 'romance', char: 'mira', on: false, at: 2 }], { maxAt: 2 });
   assert(/you set this yourself/.test(r.rejected[0][1]));
+});
+
+test2('panel: secrets — take someone off, say someone actually knows, add who suspects, reword', async () => {
+  const chat = viewChat();
+  let r = VV.applyChanges(chat.state, [{ op: 'addSecret', id: 'sec', owner: 'ren', text: 'he was a thief', at: 2, knowers: [] }, { op: 'knows', secret: 'sec', who: 'mira', kind: 'suspects', at: 2, type: 'suspicion' }], { maxAt: 2 });
+  chat.state = r.state;
+  const box = () => VV.stateSecretsView(chat);
+  assert(/Mira suspects/.test(box().text), box().text);
+  await find(box(), (n) => n.tag === 'button' && n.attrs.title === 'They actually know it').listeners.click[0]();
+  assert.strictEqual(chat.state.secrets.sec.knows.mira.kind, 'knows');
+  await find(box(), (n) => n.tag === 'button' && n.attrs.title === 'They do not know this').listeners.click[0]();
+  assert(!chat.state.secrets.sec.knows.mira);
+  vstub.answers.push('Mira', 'suspects');
+  await find(box(), (n) => n.tag === 'button' && /Someone knows/.test(n.text)).listeners.click[0]();
+  assert.strictEqual(chat.state.secrets.sec.knows.mira.kind, 'suspects');
+  vstub.answers.push('he used to steal cars');
+  await find(box(), (n) => n.tag === 'button' && n.attrs.title === 'Reword').listeners.click[0]();
+  assert.strictEqual(chat.state.secrets.sec.text, 'he used to steal cars');
 });
 
 test2('your edits survive a rewind to before them (unless what they are about is gone)', () => {

@@ -1,87 +1,90 @@
-# The "State" memory format — plan
+# Story Manager — design brief (v4.9)
 
-A third memory format next to Classic and Facts, switched per story (one full rebuild; the
-Facts data stays, so switching back works). Chapters, auto-manage, sync, import, Continue in a
-new chat, Diagnostics and export stay as they are. **The pinned message has no size limit**: it
-stays smaller only because finished or outdated things are closed, made dormant or replaced.
+A Tampermonkey userscript for MiniApps.ai. It keeps a **story state** for each chat, written by a
+"keeper" AI (DeepSeek, `deepseek-chat`, OpenAI-compatible API) and pins it into the chat as one
+message the story AI always sees. It must work for any story, run by itself while the user plays,
+and never cut the pinned message to a size limit (see CLAUDE.md for the standing rules).
 
 ## 1. The state
-- **Characters** (permanent IDs, names can change):
-  - lasting: basics, appearance, personality & voice, values, motivations & ambitions, fears &
-    insecurities, internal conflicts, communication style (how they talk, joke, show
-    affection), recurring patterns (how they usually react), skills, likes / dislikes /
-    boundaries, backstory;
-  - now: where, doing, emotional state and its cause, current wants and plans;
-  - development: how and why they changed.
-  - A lasting trait from the keeper needs evidence from **two different replies** before it
-    counts (one odd reaction is a moment, not a personality).
-- **Relationships, directional**: each character's own view of each other (feelings, trust,
-  what they think it is, what they intend), plus shared history and where things stand.
-- **Groups** (optional): members and roles, dynamic, agreements, tensions, shared plans.
-- **Threads**: goals, promises, appointments, mysteries. Status **active · dormant · waiting ·
-  done · failed · cancelled**. Nothing closes because it was not mentioned; long-unmentioned
-  threads become dormant and stay listed. Level major / minor / routine, steps, opened / closed
-  reply, how it ended.
-- **Secrets**: whose, what; who knows, suspects, or believes something false (since which reply, how).
-- **World**: setting, rules, places, date and time.
-- **Story moments**: event, who, level, and optionally emotional impact, lasting consequence,
-  resolution, lingering feelings.
-- **Rules**: your permanent instructions the story must respect.
+One structured state per story, rebuilt at any time by replaying its history of changes.
 
-## 2. Changes
-The keeper answers with changes (JSON). Each has the reply it comes from, a quote where it
-closes something or reveals a secret, an **information type** (event · intention · belief ·
-suspicion · hypothetical) and a **certainty** (explicit · inferred · uncertain).
-- Only an *explicit or inferred event* closes a thread, adds a moment or makes someone know a secret.
-- "Maybe we should cancel the wedding" is a suggestion; the wedding stays open.
+- **Characters** (permanent ids; places, items, groups and creatures are entries too):
+  - lasting: basics, appearance, personality, values, motivations, fears & insecurities, inner
+    conflicts, communication style, usual reactions, skills, likes, dislikes, boundaries,
+    backstory, how they have changed;
+  - now: where, doing, feeling (with its cause), wants — one moment: a newer reply's values
+    replace older ones;
+  - **two-sided relationships**: each character's own view of each other (feelings, trust, what
+    they think it is, what they intend), plus shared history and where they stand;
+  - roles: the **main character (MC)** and the MC's **romantic interests** — suggested by the
+    manager, confirmed or corrected by the user.
+- **Groups**: members, dynamic, roles, agreements, tensions, plans. A group can own a thread or a
+  secret; a group named among people stands for its members.
+- **Threads**: goals, promises, appointments, mysteries. Status active · waiting · done · failed ·
+  cancelled; a long-untouched open thread is shown as **dormant** (never closed for being quiet).
+- **Secrets**: whose, what; who knows, suspects or wrongly believes (knowing is never undone).
+- **World**: setting, rules, places, the current time.
+- **Moments**: important events with their emotional weight (impact, consequence, resolution,
+  lingering feelings).
+- **Rules**: the user's permanent instructions.
 
-## 3. Rules before applying
-Target IDs exist; the reply is within what was read; closes need a quote really in that reply;
-merges only of the same kind and never two people's separate goals; repeated changes are ignored
-(idempotent); accepted changes of one request apply together or not at all; refused ones are
-listed with why.
+## 2. How the keeper writes it
+- The keeper answers with **changes**, not prose. With DeepSeek they come through a **strict tool
+  format** (every field required, only allowed words); plain JSON is the fallback.
+- Every change has the reply it comes from, an information type (event · intention · belief ·
+  suspicion · hypothetical) and a certainty (explicit · inferred · uncertain).
+- **Checks** before anything is applied: ids must exist; only an event closes a thread, adds a
+  moment or makes someone know a secret; closing and knowing need a quote really in that reply;
+  hypotheticals are not recorded; a trait the keeper only inferred counts once a second reply
+  shows it; plans of different people never merge (one group containing the other's people does);
+  the same answer twice changes nothing; one request's changes apply together or not at all.
+- **Lenient reading** (safety net behind the strict format): the keeper's own words for kinds,
+  fields and statuses; names instead of ids; missing reply numbers from the quote; things made
+  before they are used; someone mentioned for the first time becomes a character.
+- **Your edits win**: a correction gives way only to something newer; a lock never; rules, marks
+  and MC set by the user are never changed by the keeper. Your edits survive rewinds.
 
-**Your edits**: a *correction* (default) fixes the memory but later story events may change it
-again; a *locked* item cannot be changed by the keeper; a *rule* is a permanent instruction.
+## 3. Reading the story
+- Each AI reply (with the user's message before it) is read once it is no longer among the newest
+  *hold back* replies (default 3; 1 suggested). One request per reply in play; a rebuild reads up to
+  20 replies or ~60,000 characters per request, saved after each.
+- The request: the instructions, the state as the keeper sees it (ids, what is true now), the
+  replies. The answer: changes and a one-line note per reply.
+- **Chapters** every 5 replies, written from the replies themselves, in a second slot alongside;
+  older chapters get a short version. A failed chapter is retried at the next update.
+- **Review** every 25 replies: the original text of those replies against the whole state — adds
+  what was missed, merges duplicates, updates what is out of date.
+- **Roles**: after a rebuild and with each review, a suggestion of the MC and romantic interests.
+- **Portraits** of the main characters, from the state (and the user's Must remember), rewritten
+  when they have changed a lot.
+- **The cast** from the user's first message, once per story.
+- **Rewinds**: a deleted, edited, redone or continued reply that was already read rolls the state
+  back to before it (locally, no request) and the replies from there are read again.
+- MiniApps' *keep going* extends the same reply; it is read as one reply.
 
-## 4. History and rewinds
-Every accepted change is kept in order; the state is the result of replaying them. A rewind
-(you change reply 8, the old 9–15 are gone) replays the changes from before reply 8 —
-locally, no keeper requests. An edit in the middle that keeps later replies re-reads those
-replies (shown with the number of requests first).
+## 4. The pinned message (no size limit)
+Must remember · Rules · Now (everyone's latest state, with its reply) · Open threads (active,
+waiting, dormant) · What could happen next · Who knows what · Characters (portrait, lines, views)
+· Groups · World · Story moments · History by chapter.
 
-## 5. Rebuild and writing on
-- Rebuild: chapters kept or rewritten; the state built in order, chunk size from the text
-  (state + chunk must fit what DeepSeek reads; the changes what it can write); progress saved
-  after every chunk; a final review.
-- Each final reply: one request (state + reply in; changes + a short reply summary out).
-- Every 5 replies a chapter. Every 25 replies, and after big events, a review that may also
-  **add what was missed**, with evidence from the original replies it is given.
-- Main characters' portraits are written from the state.
+## 5. Making things happen
+- **What could happen next** (automatic, every 10 replies; off · gentle · lively): ideas from the
+  state — someone missing for a while who would come looking, something due, an old thread, and in
+  lively mode consequences, complications, off-screen life, surprises. Ideas, never state.
+- **Meanwhile** tab (on request): what everyone in the current scene would do next, and what the 3
+  romantic interests longest without a proper scene are doing right now, plus one thing that could
+  break in — to copy into the next message. Nothing recorded.
 
-## 6. Pinned message (built from the state)
-Must remember · Rules · Now · Open threads (active, waiting, dormant) · Who knows what ·
-Characters (main and in-scene in full) · Groups · World · Recent moments · History.
+## 6. Panel
+Story (Must remember, Rules, the state as text, last update's report) · Characters (each line:
+correct, lock, remove; add; rename; merge; ⭐ MC; 💕 romantic interest) · Threads (done, cancelled,
+open again, reword, lock) · Chapters · Changes (every update, review and edit, with undo) ·
+Meanwhile. Import a story (.txt/.md) from a chat or from a bot's own page; Continue in a new chat.
+The old Classic/Facts code stays in the file but is hidden and does not run for State stories.
 
-## 7. Diagnostics
-Pinned message tokens, state tokens (keeper input), how full the keeper's context is, growth
-per 100 replies, requests and size per update. The keeper's view of the state is built by one
-function, so loading only part of the state can be added later without a redesign.
-
-## 8. Testing
-- No keeper: applying, rules, idempotency, rewinds, user edits (Phase 1).
-- Scenarios: suggestion vs event, dormant promise, secret spreading / suspected / false belief,
-  one-sided feelings, rewind, duplicate merge, place not a person.
-- Real story: rebuild as State and compare with Facts (open threads, contradictions,
-  duplicates, wrong closures, size), and compare the storyteller's replies with each.
-
-## 9. Order
-1. Phase 1: state, changes, rules, history and rewinds, user edits; tests. No keeper.
-2. Phase 2: keeper prompts, rebuild, pinned message from the state.
-3. Phase 3: ongoing updates, review pass, portraits, diagnostics.
-4. Try it on the main story; compare with Facts.
-5. Phase 4: panel views and hand-editing.
-6. Decide on the default.
-
-Later and separate, only if wanted: a story director (where things could go, time and
-appointments, repetition, forgotten characters). It never writes into the memory as fact.
+## 7. Not done / later
+- A warning (with the request count) before re-reading many replies after an edit far back.
+- Editing secrets, groups, world facts and moments by hand (they can be undone, not typed into).
+- Requests-per-update in diagnostics.
+- Counting chapters / reviews / ideas by amount of text instead of number of replies (matters with
+  heavy use of *keep going*).

@@ -361,7 +361,7 @@ const pipe = new Function('stub', core + `
   const makeChapter = (...a) => stub.makeChapter(...a);
   const SM_VERSION = '9.9.9';
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -701,6 +701,31 @@ test2('a chapter whose text starts on the heading line is read (it was thrown aw
   assert(make);
 });
 
+test2('the manager suggests the MC and the romantic interests; you fix them, and what you set it never changes', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'jacek', name: 'Jacek', at: 1 }, { op: 'addChar', id: 'hana', name: 'Hana', at: 1 }, { op: 'addChar', id: 'bo', name: 'Bo', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 },
+    { op: 'view', from: 'hana', to: 'jacek', part: 'feelings', text: 'his girlfriend', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  stub.answers.push(JSON.stringify({ mc: 'Jacek', romantic: ['Hana', 'Bo'] }));
+  await P.suggestRoles(chat);
+  assert.deepStrictEqual(chat.state.mc, { id: 'jacek', by: 'keeper' });
+  assert(chat.state.chars.hana.romance && chat.state.chars.bo.romance && chat.state.chars.bo.romanceBy === 'keeper');
+  assert.strictEqual(P.centralChar(chat), 'jacek');
+  // You fix it: Bo is not a romantic interest, Mira is, and Jacek is indeed you.
+  const at = chat.log.length;
+  const mine = (c) => Object.assign({ by: 'user', at, type: 'event', certainty: 'explicit' }, c);
+  let r = P.applyChanges(chat.state, [mine({ op: 'romance', char: 'bo', on: false }), mine({ op: 'romance', char: 'mira', on: true }), mine({ op: 'mc', char: 'jacek' })], { maxAt: at });
+  chat.state = r.state; chat.stateLog = chat.stateLog.concat(r.log);
+  // The next suggestion disagrees: what you set stays.
+  stub.answers.push(JSON.stringify({ mc: 'Hana', romantic: ['Bo'] }));
+  await P.suggestRoles(chat);
+  assert.deepStrictEqual(chat.state.mc, { id: 'jacek', by: 'user' });
+  assert.strictEqual(chat.state.chars.bo.romance, false);
+  assert.strictEqual(chat.state.chars.mira.romance, true);
+  assert(!chat.state.chars.hana.romance, 'a suggestion the manager no longer makes is taken back (it was only suggested)');
+});
+
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----
 const viewsSrc = src.slice(src.indexOf('  const STATE_LABEL = {'), src.indexOf('  // A story from the old version: waiting for its rebuild.'));
 function fakeDom() {
@@ -797,9 +822,10 @@ test2('panel: marking a romantic interest by hand; Meanwhile is told to use only
   await find(mira, (n) => n.tag === 'button' && /Mark as romantic interest/.test(n.text)).listeners.click[0]();
   assert.strictEqual(chat.state.chars.mira.romance, true);
   assert(/^💕 Mira/.test(VV.stateCharactersView(chat).kids.find((d) => /Mira/.test(d.kids[0].text)).kids[0].text));
-  assert(/Mira \[MARKED BY THE USER AS A ROMANTIC INTEREST\]/.test(P.castByLastScene(chat)), P.castByLastScene(chat));
-  const r = VV.applyChanges(chat.state, [{ op: 'romance', char: 'ren', on: true, at: 2 }], { maxAt: 2 });
-  assert(/only you/.test(r.rejected[0][1]));
+  assert(/Mira \[MARKED AS A ROMANTIC INTEREST\]/.test(P.castByLastScene(chat)), P.castByLastScene(chat));
+  // The keeper never changes what the user set.
+  const r = VV.applyChanges(chat.state, [{ op: 'romance', char: 'mira', on: false, at: 2 }], { maxAt: 2 });
+  assert(/you set this yourself/.test(r.rejected[0][1]));
 });
 
 test2('your edits survive a rewind to before them (unless what they are about is gone)', () => {

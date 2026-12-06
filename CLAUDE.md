@@ -6,4 +6,8 @@
 - **No band-aid fixes.** Find and fix the root cause, so the fix holds for any and all stories, not just the export being looked at. A workaround (tolerating bad input, guessing a missing value) is only a safety net behind a real fix, never instead of one, and say plainly which is which.
 - Do not run the browser test suite (`test/e2e.test.js`); release after the unit, genre and real-story tests.
 - Keep exported test stories (`test/data/`) out of git.
-- **Spot-check every export with the story.** Whenever the user sends an "Export with the story" file, besides what they asked: run the whole-file checks (refusals and their causes, things in the story never recorded, threads that should have closed, duplicates, gaps) and read a few randomly chosen replies from different parts of the story closely against what the manager recorded from them. Report briefly what was missed, wrong or fine.
+- **Spot-check every export with the story.** Whenever the user sends an "Export with the story" file, besides what they asked:
+  - run the whole-file checks (refusals and their causes, things in the story never recorded, threads that should have closed, duplicates, gaps);
+  - read **every 20th reply** (20, 40, 60, …) and **the last 20 replies** closely against what the manager recorded from them;
+  - check **everything the manager made and uses** against the story: the pinned message, "Now", threads, secrets (who knows), characters and views, MC and romantic-interest marks, groups, world, moments, chapters, portraits, ideas;
+  - report briefly what was missed, wrong or fine.

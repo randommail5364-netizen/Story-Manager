@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.14.0
+// @version      4.15.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -668,6 +668,7 @@
 
   let settings = Object.assign({}, DEFAULT_SETTINGS);
   let chatIndex = [];           // ids of every chat we have state for
+  let deletedChats = [];        // stories whose memory the user deleted (synced, so no device brings them back)
   // A small summary of every story (when it last changed, when it was synced, its bot, whether
   // it has a memory), so the stories need not all be loaded: only the one open is.
   let chatMeta = {};
@@ -743,6 +744,8 @@
       return chats[id];
     }
     if (!create) return null;
+    // A story whose memory the user deleted is not started again by itself.
+    if (deletedChats.includes(id)) { chats[id] = Object.assign(newChat(id), { enabled: false, deletedByUser: true }); return chats[id]; }
     chats[id] = newChat(id);
     if (!chatIndex.includes(id)) {
       chatIndex.push(id);
@@ -786,7 +789,19 @@
       chat.reviewAt || 0, chat.rolesAt == null ? '' : chat.rolesAt, chat.awaitingRebuild ? 1 : 0, chat.writer ? chat.writer.device : '']));
   }
 
+  // Deleting a story's memory: gone from this device, and (through the synced list) from the others
+  // and from GitHub. The chat itself on MiniApps is not touched.
+  async function forgetStory(id) {
+    if (!deletedChats.includes(id)) { deletedChats.push(id); await Store.set('deletedChats', deletedChats); }
+    delete chats[id];
+    chatIndex = chatIndex.filter((x) => x !== id);
+    await Store.set('chatIndex', chatIndex);
+    if (chatMeta[id]) { delete chatMeta[id]; await Store.set('chatMeta', chatMeta); }
+    await Store.set('chat:' + id, null);
+    await Store.set('keeperTest:' + id, null);
+  }
   async function saveChat(chat, fromSync) {
+    if (chat.deletedByUser || deletedChats.includes(chat.id)) return; // (its memory was deleted)
     const key = contentKey(chat);
     if (fromSync) chat.contentKey = key; // as loaded from the other device: not a change made here
     else if (key !== chat.contentKey) {
@@ -908,10 +923,14 @@
         // Which stories changed on GitHub (index.json; an older gist without it: every file is read).
         let remoteIndex = null;
         try { remoteIndex = gist.files['index.json'] ? await readFile(gist.files['index.json']) : null; } catch (e) { /* read them all */ }
+        // Stories deleted on any device: dropped here too.
+        let remoteDeleted = [];
+        try { remoteDeleted = gist.files['deleted.json'] ? (await readFile(gist.files['deleted.json'])) || [] : []; } catch (e) { /* none */ }
+        for (const cid of remoteDeleted) if (typeof cid === 'string' && !deletedChats.includes(cid)) await forgetStory(cid);
         const remote = {};
         for (const [name, f] of Object.entries(gist.files || {})) {
           const m = name.match(/^chat-([0-9a-f-]+)\.json$/i);
-          if (!m) continue;
+          if (!m || deletedChats.includes(m[1])) continue;
           const known = chatMeta[m[1]];
           if (remoteIndex && known && (remoteIndex[m[1]] || 0) <= (known.changedAt || 0)) continue; // (not newer: not downloaded)
           // Big files come without their content: it is read from raw_url.
@@ -964,14 +983,17 @@
           files['chat-' + cid + '.json'] = { content: JSON.stringify(Object.assign({}, c, { syncedAt: undefined })) };
         }
         if (helperAll.some((h) => !remoteHelpers.includes(h)) || remoteHelpers.some((h) => notHelpers.includes(h))) files['helpers.json'] = { content: JSON.stringify(helperAll) };
+        // Deleted stories: their files removed from GitHub, and the list kept there for the other devices.
+        for (const cid of deletedChats) if (gist.files && gist.files['chat-' + cid + '.json']) files['chat-' + cid + '.json'] = null;
+        if (deletedChats.some((x) => !remoteDeleted.includes(x))) files['deleted.json'] = { content: JSON.stringify([...new Set(remoteDeleted.concat(deletedChats))]) };
         // The index: when each story last changed (so other devices download only newer ones).
         const index = {};
         for (const cid of chatIndex) { const at = chats[cid] ? chats[cid].changedAt : chatMeta[cid] && chatMeta[cid].changedAt; if (at) index[cid] = Math.max(at, (remoteIndex && remoteIndex[cid]) || 0); }
-        for (const [cid, at] of Object.entries(remoteIndex || {})) if (!(cid in index)) index[cid] = at;
+        for (const [cid, at] of Object.entries(remoteIndex || {})) if (!(cid in index) && !deletedChats.includes(cid)) index[cid] = at;
         if (JSON.stringify(index) !== JSON.stringify(remoteIndex)) files['index.json'] = { content: JSON.stringify(index) };
         if (notHelpers.some((h) => !remoteNot.includes(h))) files['not-helpers.json'] = { content: JSON.stringify(notHelpers) };
         if ((settings.settingsAt || 0) > ((remoteSettings && remoteSettings.at) || 0)) files['settings.json'] = { content: JSON.stringify({ at: settings.settingsAt, values: sharedSettings() }) };
-        const names = Object.keys(files).filter((n) => /^chat-/.test(n));
+        const names = Object.keys(files).filter((n) => /^chat-/.test(n) && files[n]);
         if (Object.keys(files).length) {
           await gh('PATCH', '/gists/' + id, { files });
           if (files['settings.json']) sync.remoteSettings = { at: settings.settingsAt, keeper: settings.provider === 'miniapps' ? settings.miniappsSlug : settings.provider };
@@ -2362,8 +2384,14 @@
     const name = (id) => (s.chars[id] ? s.chars[id].name : s.groups[id] ? s.groups[id].name : id);
     const live = (items) => (items || []).filter((i) => !i.retired);
     const out = [];
-    if (chat.pinned && chat.pinned.trim()) out.push('## Must remember\n' + chat.pinned.trim());
-    if (s.rules.length) out.push('## Rules\n' + s.rules.map((r) => '- ' + r.text).join('\n'));
+    // The user's own notes and rules come before everything else: before the rest of these notes,
+    // the story so far, the setup and the story AI's own knowledge. They open the notes and close them
+    // (the end is what the story AI reads last).
+    const must = (chat.pinned || '').trim();
+    const rules = s.rules.map((r) => '- ' + r.text).join('\n');
+    const PRIORITY = '(These are the user\'s own instructions. They come FIRST: if anything else — the notes below, the story so far, the story\'s setup or your own knowledge — says otherwise, follow these.)';
+    if (must) out.push('## Must remember\n' + PRIORITY + '\n' + must);
+    if (rules) out.push('## Rules\n' + (must ? '' : PRIORITY + '\n') + rules);
     const time = s.world.time;
     // Everyone's latest known state (where, doing, feeling), newest first, with the reply it is
     // from, so the story AI can tell who is in the current scene and what is older.
@@ -2416,6 +2444,7 @@
     if (moments.length) out.push('## Story moments\n' + moments.map((m) => '- (reply ' + m.at + ') ' + m.who.map(name).join(', ') + ': ' + m.text +
       [['impact', 'it left'], ['consequence', 'since then'], ['resolution', 'resolved'], ['lingering', 'still']].filter(([k]) => m[k]).map(([k, w]) => '; ' + w + ': ' + m[k]).join('')).join('\n'));
     if (chat.chapters.length) out.push('## History, chapter by chapter\n' + chaptersText(chat, Infinity));
+    if (must || rules) out.push('## Remember: the user\'s instructions come first\n' + [must, rules].filter(Boolean).join('\n'));
     return out.join('\n\n');
   }
   // How big things are (for watching growth; nothing is cut by them). Tokens ≈ characters / 3.5.
@@ -7428,6 +7457,7 @@
     if (!settings.rotateSet) { settings.helperRotate = DEFAULT_SETTINGS.helperRotate; settings.rotateSet = true; }
     if (!DETAIL[settings.detail]) settings.detail = DEFAULT_SETTINGS.detail;
     chatIndex = await Store.get('chatIndex', []);
+    deletedChats = await Store.get('deletedChats', []) || [];
     learned = await Store.get('learned', null);
     // Older versions could learn e.g. the pinned messages as the message list.
     if (learned && NOT_MESSAGE_LIST.test(learned.template)) { learned = null; await Store.set('learned', null); }
@@ -9603,7 +9633,17 @@
         el('button', { class: 'btn', onclick: show }, 'Diagnostics'),
         el('button', { class: 'btn', onclick: copy }, 'Copy diagnostics'),
         el('button', { class: 'btn', onclick: exportForTesting }, 'Export for testing'),
-        el('button', { class: 'btn', onclick: exportWithStory, title: 'The memory plus the whole chat text, to check how well the manager is doing' }, 'Export with the story')),
+        el('button', { class: 'btn', onclick: exportWithStory, title: 'The memory plus the whole chat text, to check how well the manager is doing' }, 'Export with the story'),
+        el('button', { class: 'btn', onclick: async () => {
+          const c = currentId && chats[currentId];
+          if (!c) { toast('Open the story first.'); return; }
+          if (busy[c.id]) { toast('The story is being updated right now — try again in a moment'); return; }
+          if (!confirm('Delete this story\'s memory from Story Manager — on this device, your other devices and GitHub sync? This cannot be undone. The chat itself on MiniApps is not touched (delete it there if you want it gone too).')) return;
+          await forgetStory(c.id);
+          scheduleSync();
+          renderPanel(true);
+          toast('The story\'s memory is deleted.');
+        } }, '🗑 Delete this story\'s memory')),
       el('details', { class: 'entrybox' }, el('summary', {}, '🧪 Keeper test'), el('div', { class: 'btns' },
         el('button', { class: 'btn', onclick: async () => {
           const chat = currentId && chats[currentId];

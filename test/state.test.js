@@ -828,6 +828,18 @@ test2('"rebuild recommended": only when a reply in the story was read before the
   assert(P.rebuildDue(chat));
 });
 
+test2('the user\'s Must remember and rules come first: they open the pinned message with a priority line, and close it again', async () => {
+  const chat = newStory();
+  chat.pinned = 'The band has eleven members.';
+  stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'ren', name: 'Ren', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  chat.chapters = [{ title: 'One', text: 'Something happened.' }];
+  const t = P.statePinned(chat);
+  assert(/^## Must remember\n\(These are the user's own instructions\. They come FIRST/.test(t), t.slice(0, 200));
+  assert(/## Remember: the user's instructions come first\nThe band has eleven members\.$/.test(t), t.slice(-200));
+  assert(t.indexOf('History, chapter by chapter') < t.lastIndexOf('The band has eleven members'));
+});
+
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----
 const viewsSrc = src.slice(src.indexOf('  const STATE_LABEL = {'), src.indexOf('  // A story from the old version: waiting for its rebuild.'));
 function fakeDom() {

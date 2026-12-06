@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.13.1
+// @version      4.13.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -8035,7 +8035,7 @@
     .fab.busy .dot { display: block; background: #f5b400; animation: pulse 1s infinite; }
     .fab.err .dot { display: block; background: #e5484d; }
     /* "Rebuild recommended": a bigger badge, so the ↻ in it can be seen. */
-    .fab.rebuild .dot { display: flex; align-items: center; justify-content: center; top: -4px; right: -4px; width: 20px; height: 20px; background: #f5a524; }
+    .fab.rebuild .dot { display: flex; align-items: center; justify-content: center; top: -4px; right: -4px; width: 20px; height: 20px; background: #e5484d; }
     .fab.rebuild .dot::after { content: '↻'; font-size: 14px; font-weight: 700; line-height: 1; color: #fff; }
     .fab.off { background: #777; }
     @keyframes pulse { 50% { opacity: .3; } }

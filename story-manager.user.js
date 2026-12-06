@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.11.0
+// @version      4.12.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -9478,6 +9478,28 @@
     const ok = downloadText('story-manager-test-' + currentId.slice(0, 8) + '.json', JSON.stringify(testExport(chat), null, 1));
     toast(ok ? 'Saved the test file. It holds your story\'s summaries and memory (not the chat itself).' : 'Could not save the file.', !ok);
   }
+  // The same, plus the whole chat (every message of the user's and every reply, with the reply
+  // number the manager gave it), so what the story said can be checked against what was recorded.
+  async function exportWithStory() {
+    const chat = currentId && chats[currentId];
+    if (!chat) { toast('Open the story first.'); return; }
+    if (!confirm('Export the memory together with the whole chat text? The file then holds your full story, so share it only where you want it.')) return;
+    toast('Reading the whole chat…');
+    let msgs;
+    try { msgs = await fetchMessages(chat.id, { mode: 'full' }); } catch (e) { toast('Could not read the chat: ' + (e.message || e), true); return; }
+    const atOf = new Map(chat.log.map((e) => [e.id, e.at]));
+    const data = Object.assign(testExport(chat), {
+      kind: 'story-manager-test-export-with-story',
+      story: msgs.filter((m) => m.role === 'user' || m.role === 'assistant').map((m, i) => ({
+        i: i + 1, role: m.role, id: m.id, reply: atOf.get(m.id) || null,
+        held: m.role === 'assistant' && !atOf.has(m.id) && m.id !== chat.greetingId ? true : undefined,
+        greeting: m.id === chat.greetingId ? true : undefined,
+        text: m.role === 'user' ? String(m.text || '').replace(MEM_BLOCK_RE, '').trim() : String(m.text || ''),
+      })),
+    });
+    const ok = downloadText('story-manager-check-' + chat.id.slice(0, 8) + '.json', JSON.stringify(data, null, 1));
+    toast(ok ? 'Saved: memory and the whole story (' + data.story.length + ' messages).' : 'Could not save the file.', !ok);
+  }
   function diagnosticsBox() {
     const box = el('textarea', { readonly: true, class: 'diag' });
     box.style.display = 'none';
@@ -9497,7 +9519,8 @@
       el('div', { class: 'btns' },
         el('button', { class: 'btn', onclick: show }, 'Diagnostics'),
         el('button', { class: 'btn', onclick: copy }, 'Copy diagnostics'),
-        el('button', { class: 'btn', onclick: exportForTesting }, 'Export for testing')),
+        el('button', { class: 'btn', onclick: exportForTesting }, 'Export for testing'),
+        el('button', { class: 'btn', onclick: exportWithStory, title: 'The memory plus the whole chat text, to check how well the manager is doing' }, 'Export with the story')),
       el('details', { class: 'entrybox' }, el('summary', {}, '🧪 Keeper test'), el('div', { class: 'btns' },
         el('button', { class: 'btn', onclick: async () => {
           const chat = currentId && chats[currentId];

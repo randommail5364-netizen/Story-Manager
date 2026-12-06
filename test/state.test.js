@@ -896,6 +896,21 @@ test2('your edits survive a rewind to before them (unless what they are about is
   assert(c.state.chars.ren.fields.likes[0].text === 'tea' && !c.state.chars.bo && c.state.rules.length === 1);
 });
 
+test2('sync: changes that touch only the story state (edits, reviews, portraits, ideas, marks) and the writing device count as changes', () => {
+  const grab = (name) => { const a = src.indexOf('  function ' + name + '('); let d = 0; for (let i = src.indexOf('{', a); i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(a, i + 1); } };
+  const key = new Function(grab('hashText') + grab('contentKey') + '\nconst factsMode = () => false;\nreturn contentKey;')();
+  const chat = { format: 'state', memory: '', pinned: '', enabled: true, title: '', ignored: [], chapters: [], log: [], entries: [], stateLog: [{ run: 'r1', seenKey: 'a' }] };
+  const k0 = key(chat);
+  chat.stateLog.push({ run: 'user-1', seenKey: 'b' });
+  const k1 = key(chat);
+  assert.notStrictEqual(k0, k1, 'a hand edit is a change');
+  chat.statePortraits = { ren: { text: 'x' } };
+  assert.notStrictEqual(key(chat), k1, 'a portrait is a change');
+  const k2 = key(chat);
+  chat.writer = { device: 'd2', at: 1 };
+  assert.notStrictEqual(key(chat), k2, 'which device is writing syncs');
+});
+
 (async () => {
   for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
   console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');

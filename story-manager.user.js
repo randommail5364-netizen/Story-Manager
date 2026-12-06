@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.10.0
+// @version      4.11.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -656,6 +656,7 @@
     threadsShown: 'records', // Open Threads in the pinned message: 'records' (built from the goals) or 'keeper' (the keeper's own text)
     momentsShown: 'important', // key moments in the pinned message: 'important' or 'all'
     blockSounds: true, // keep MiniApps' own sounds from taking the phone's audio
+    fixEditJump: true, // keep the chat still and the caret visible while editing a message
     buttonSide: 'right',
   };
 
@@ -777,7 +778,12 @@
     return hashText(JSON.stringify([chat.format, chat.memory, chat.pinned, chat.enabled, chat.title, chat.ignored, chat.chapters,
       chat.log.map((e) => [e.id, e.text, e.facts, e.records, e.folded, e.chapter, e.nofacts]),
       factsMode(chat) ? null : (chat.entries || []).map((e) => [e.name, e.kind, e.aliases, e.text, e.always]),
-      chat.manualRecords, chat.hiddenRecords, chat.portraits, chat.keptMoments, chat.relMap, chat.reconRecords, chat.secretAlias, chat.commitReg, chat.commitAlias, chat.sortings, chat.commitChecked, chat.commitTier, chat.commitTierV2]));
+      chat.manualRecords, chat.hiddenRecords, chat.portraits, chat.keptMoments, chat.relMap, chat.reconRecords, chat.secretAlias, chat.commitReg, chat.commitAlias, chat.sortings, chat.commitChecked, chat.commitTier, chat.commitTierV2,
+      // The story state (its history decides it: every change, edit and undo shows here), what is made
+      // from it, and which device is writing — so all of it syncs, not only new replies.
+      (chat.stateLog || []).length, ((chat.stateLog || [])[(chat.stateLog || []).length - 1] || {}).seenKey || '', (chat.stateLog || []).map((c) => c.run).filter((x, i, a) => a.indexOf(x) === i).join(','),
+      Object.entries(chat.statePortraits || {}).map(([k, p]) => k + ':' + (p.text || '').length), chat.directorIdeas ? chat.directorIdeas.at + ':' + chat.directorIdeas.ideas.length : '',
+      chat.reviewAt || 0, chat.rolesAt == null ? '' : chat.rolesAt, chat.awaitingRebuild ? 1 : 0, chat.writer ? chat.writer.device : '']));
   }
 
   async function saveChat(chat, fromSync) {
@@ -7263,6 +7269,9 @@
     if (!final && usable.length && usable[usable.length - 1].role === 'assistant') usable = usable.slice(0, -1);
     chat.knownMessages = countMessages(chat, msgs);
     if (!chat.enabled || busy[id]) return;
+    // Another device is the one being written on: it reads the new replies; this one loads its copy.
+    await deviceReady;
+    if (stateMode(chat) && !isWriter(chat)) { await saveChat(chat); if (id === currentId) renderPanel(); return; }
     // The site only loads the newest messages. When they don't reach back to
     // what the memory already holds, read further back to see what is missing.
     const done = new Set(chat.processedIds);
@@ -7544,6 +7553,102 @@
   const sendShapes = [];        // the fields of recent send requests, for Diagnostics
   const lastSentInfo = {};      // chat id -> what the last message carried
 
+  // ---------------------------------------------------------------------------
+  // Editing a message on MiniApps: the site jumps the chat while you type (the edit box resizes
+  // and the list loses its place), so the line you are writing slides out of view. While a
+  // message is being edited, the chat keeps its place and the line being typed stays visible.
+  // (Only boxes inside the scrolling chat — the message box at the bottom is left alone.)
+  // ---------------------------------------------------------------------------
+  const scrollerOf = (node) => {
+    for (let n = node && node.parentElement; n && n !== document.body; n = n.parentElement) {
+      const o = getComputedStyle(n).overflowY;
+      if ((o === 'auto' || o === 'scroll') && n.scrollHeight > n.clientHeight + 4) return n;
+    }
+    return null;
+  };
+  const isEditBox = (t) => t && t.id !== 'story-manager-root' && (t.tagName === 'TEXTAREA' || t.isContentEditable) && !!scrollerOf(t);
+  // Where the caret is on screen (top and bottom), for a textarea (through a copy of its text) or
+  // an editable element (through the selection).
+  function caretRect(t) {
+    if (t.tagName !== 'TEXTAREA') {
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount) return null;
+      const r = sel.getRangeAt(0).getClientRects()[0] || sel.getRangeAt(0).getBoundingClientRect();
+      return r && (r.top || r.bottom) ? { top: r.top, bottom: r.bottom } : null;
+    }
+    const cs = getComputedStyle(t);
+    const m = document.createElement('div');
+    for (const p of ['boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight', 'textTransform', 'wordSpacing', 'textIndent', 'tabSize']) m.style[p] = cs[p];
+    m.style.cssText += ';position:absolute;visibility:hidden;top:0;left:-9999px;white-space:pre-wrap;word-wrap:break-word;overflow:hidden;';
+    m.textContent = t.value.slice(0, t.selectionEnd);
+    const mark = document.createElement('span');
+    mark.textContent = '​';
+    m.append(mark);
+    document.body.append(m);
+    const y = mark.offsetTop;
+    const h = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.3 || 20;
+    m.remove();
+    const box = t.getBoundingClientRect();
+    const top = box.top + y - t.scrollTop;
+    return { top, bottom: top + h };
+  }
+  // Scroll the chat just enough for the caret to be visible (above the phone's keyboard too).
+  function keepCaretVisible(t, sc) {
+    const r = caretRect(t);
+    if (!r) return;
+    const vv = window.visualViewport;
+    const area = sc.getBoundingClientRect();
+    const top = Math.max(area.top, vv ? vv.offsetTop : 0) + 8;
+    const bottom = Math.min(area.bottom, vv ? vv.offsetTop + vv.height : window.innerHeight) - 12;
+    if (r.bottom > bottom) sc.scrollTop += r.bottom - bottom;
+    else if (r.top < top) sc.scrollTop -= top - r.top;
+  }
+  (function editJumpFix() {
+    let box = null, sc = null, saved = null;
+    const on = () => settings.fixEditJump !== false;
+    const settle = () => {
+      if (!box || !sc) return;
+      // The site moved the chat while handling the keystroke: back to where it was, then the caret into view.
+      if (saved != null && Math.abs(sc.scrollTop - saved) > 2) sc.scrollTop = saved;
+      keepCaretVisible(box, sc);
+      saved = sc.scrollTop;
+    };
+    document.addEventListener('focusin', (e) => {
+      if (!on() || !isEditBox(e.target)) return;
+      box = e.target;
+      sc = scrollerOf(box);
+      sc.style.overflowAnchor = 'none'; // (the browser's own scroll anchoring makes it jump too)
+      saved = sc.scrollTop;
+      setTimeout(settle, 350); // (after the keyboard opens)
+    }, true);
+    document.addEventListener('focusout', (e) => {
+      if (e.target !== box) return;
+      if (sc) sc.style.overflowAnchor = '';
+      box = sc = saved = null;
+    }, true);
+    // Before the site handles a keystroke: where the chat is; after it: put it back if it jumped.
+    document.addEventListener('beforeinput', (e) => { if (box && e.target === box && sc) saved = sc.scrollTop; }, true);
+    document.addEventListener('input', (e) => { if (box && e.target === box) requestAnimationFrame(() => requestAnimationFrame(settle)); }, true);
+    // Moving the caret with taps or arrow keys, and the keyboard opening or closing.
+    document.addEventListener('selectionchange', () => { if (box && document.activeElement === box) requestAnimationFrame(() => { if (!box || !sc) return; keepCaretVisible(box, sc); saved = sc.scrollTop; }); });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', () => { if (box) requestAnimationFrame(settle); });
+  })();
+
+  // This device's id (never synced), so a story knows which device the user is writing on.
+  let deviceId = '';
+  const deviceReady = (async () => { deviceId = await Store.get('deviceId', ''); if (!deviceId) { deviceId = 'd' + uuid4().slice(0, 12); await Store.set('deviceId', deviceId); } })();
+  // Only the device the user last wrote on updates a story by itself; another device with the
+  // story open just loads the synced copy (no double requests, no overwriting each other). A
+  // claim older than WRITER_HOURS no longer counts. "Update now" and "Rebuild" work anywhere.
+  const WRITER_HOURS = 6;
+  const isWriter = (chat) => !chat.writer || chat.writer.device === deviceId || Date.now() - (chat.writer.at || 0) > WRITER_HOURS * 3600000;
+  async function claimWriter(chat) {
+    await deviceReady;
+    if (chat.writer && chat.writer.device === deviceId && Date.now() - chat.writer.at < 600000) return;
+    chat.writer = { device: deviceId, at: Date.now() };
+    await saveChat(chat);
+  }
+
   on('sent', async (d) => {
     sentStats.sent++;
     if (d.shape) sendShapes.unshift({ at: Date.now(), shape: d.shape, injected: !!d.injected });
@@ -7560,6 +7665,8 @@
     // What the site sends with a message, for editing the memory message later.
     const sh = d.shape || {};
     if (sh.toolId && sh.modelId) chat.tool = { toolId: sh.toolId, revision: sh.revision || 1, modelId: sh.modelId };
+    // The user writes here: this device updates the story from now on.
+    await claimWriter(chat);
     if (typeof sh.personaId === 'string' && sh.personaId.length <= 64) chat.personaId = sh.personaId;
     if (!d.edit) chat.sentSinceInject = d.injected ? 1 : chat.sentSinceInject + 1;
     await saveChat(chat);
@@ -7839,7 +7946,7 @@
     setTimeout(() => ready.then(() => fullCheck(id)).catch(() => {}), 10000 * TIME_SCALE);
     // Older chapters' short versions, a few each time a story is opened, so
     // they do not wait for the next reply.
-    setTimeout(() => ready.then(() => { if (currentId === id && !anyBusy()) return runShortenChapters(id, SHORTEN_PER_UPDATE); }).catch(() => {}), 40000 * TIME_SCALE);
+    setTimeout(() => ready.then(() => { const c = chats[id]; if (currentId === id && !anyBusy() && !(c && stateMode(c) && !isWriter(c))) return runShortenChapters(id, SHORTEN_PER_UPDATE); }).catch(() => {}), 40000 * TIME_SCALE);
   }
 
   // Single-page app: also pick the chat id up from the address bar.
@@ -8218,6 +8325,7 @@
 
     const runNow = async (rebuild) => {
       if (busy[chat.id]) { toast('The memory is being updated right now — try again in a moment'); return; }
+      if (stateMode(chat)) await claimWriter(chat);
       try {
         await save(true);
         toast(rebuild ? 'Reading the whole chat…' : 'Checking for new messages…');
@@ -8396,6 +8504,7 @@
           ' ', el('button', { class: 'btn', onclick: () => { stopRequested[chat.id] = true; toast('Stopping after the current request…'); } }, '■ Stop')) : null,
         !isBusy && chat.backlog ? el('div', { class: 'error' }, '⚠ ' + chat.backlog.messages + ' messages are not in the memory yet (about ' +
           chat.backlog.requests + ' requests). Tap "Update now" to read them.') : null,
+        stateMode(chat) && !isWriter(chat) ? el('div', { class: 'hint' }, '📱 You last wrote this story on another device: that one reads new replies, and this one shows the synced copy. Writing a message here (or Update now) makes this the device that updates it.') : null,
         // The last error, until an update finishes — or until dismissed; one from an older version says so.
         chat.lastError ? el('div', { class: 'error' }, '⚠ ' + chat.lastError + (stateMode(chat) && chat.lastErrorV !== SM_VERSION ? ' (from an older version of Story Manager)' : '') + ' ',
           el('button', { class: 'btn', style: 'padding:2px 8px;font-size:12px', onclick: async () => { chat.lastError = ''; await saveChat(chat); renderPanel(true); } }, '✕')) : null,
@@ -9442,6 +9551,8 @@
     f.autoEnable = el('input', { type: 'checkbox', id: 'smx-auto' });
     f.autoEnable.checked = s.autoEnable;
     f.blockSounds = el('input', { type: 'checkbox', id: 'smx-sounds' });
+    f.fixEditJump = el('input', { type: 'checkbox', id: 'smx-editjump' });
+    f.fixEditJump.checked = s.fixEditJump !== false;
     f.blockSounds.checked = s.blockSounds !== false;
     f.newFormat = el('select', {}, el('option', { value: 'facts' }, 'Facts (new): characters built from facts'), el('option', { value: 'classic' }, 'Classic'));
     f.newFormat.value = s.newFormat === 'classic' ? 'classic' : 'facts';
@@ -9502,6 +9613,7 @@
       threadsShown: f.threadsShown.value,
       director: f.director.value,
       blockSounds: f.blockSounds.checked,
+      fixEditJump: f.fixEditJump.checked,
       hideHelpers: f.hideHelpers.checked,
       githubToken: f.githubToken.value.trim(),
       // A different token may belong to another GitHub account: find its gist again.
@@ -9581,6 +9693,7 @@
       el('div', { class: 'hint' }, 'The pinned message is edited (without a new reply) whenever the memory changes, so your new messages carry no memory and the chat stays short. If an edit fails, the memory is attached to messages again.'),
       el('div', { class: 'row' }, f.hideHelpers, el('label', { for: 'smx-hide' }, 'Hide the helper chats from MiniApps\' chat lists')),
       el('div', { class: 'row' }, f.autoEnable, el('label', { for: 'smx-auto' }, 'Automatically manage new chats')),
+      el('div', { class: 'row' }, f.fixEditJump, el('label', { for: 'smx-editjump' }, 'Keep the chat still while editing a message (MiniApps jumps it)')),
       el('div', { class: 'row' }, f.blockSounds, el('label', { for: 'smx-sounds' }, 'Block MiniApps\' own sounds (so your music is not paused)')),
       el('div', { class: 'hint' }, 'Stops MiniApps\' ringtones and notification sounds, and keeps its audio channel off until you tap something. Turn off if a MiniApps voice feature stops working.'),
       el('label', {}, 'Ideas for what could happen next (so the story moves without you asking)'), f.director,

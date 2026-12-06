@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.13.0
+// @version      4.13.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -8034,8 +8034,9 @@
     .fab .dot { position: absolute; top: 2px; right: 2px; width: 12px; height: 12px; border-radius: 50%; border: 2px solid #fff; display: none; }
     .fab.busy .dot { display: block; background: #f5b400; animation: pulse 1s infinite; }
     .fab.err .dot { display: block; background: #e5484d; }
-    .fab.rebuild .dot { display: block; background: #f5a524; }
-    .fab.rebuild .dot::after { content: '↻'; position: absolute; inset: -3px 0 0 0; font-size: 10px; line-height: 14px; text-align: center; color: #fff; }
+    /* "Rebuild recommended": a bigger badge, so the ↻ in it can be seen. */
+    .fab.rebuild .dot { display: flex; align-items: center; justify-content: center; top: -4px; right: -4px; width: 20px; height: 20px; background: #f5a524; }
+    .fab.rebuild .dot::after { content: '↻'; font-size: 14px; font-weight: 700; line-height: 1; color: #fff; }
     .fab.off { background: #777; }
     @keyframes pulse { 50% { opacity: .3; } }
     .panel { position: fixed; z-index: 2147483647; inset: 10px; max-width: 560px; margin: 0 auto; background: #16161d; color: #ececf1;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.13.2
+// @version      4.14.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1021,7 +1021,10 @@
   const THREAD_KINDS = new Set(['goal', 'promise', 'appointment', 'mystery']);
   const THREAD_LEVELS = new Set(['major', 'minor', 'routine']);
   const THREAD_STATUS = new Set(['active', 'waiting', 'done', 'failed', 'cancelled']); // ("dormant" is not set: see threadStatus)
-  const CLOSED_STATUS = new Set(['done', 'failed', 'cancelled']);
+  // "ended": a thread that belonged to a scene, closed by itself when that scene ended (never set by hand).
+  const CLOSED_STATUS = new Set(['done', 'failed', 'cancelled', 'ended']);
+  // How long a thread lives: for this scene only (a passing want inside it), or for the story.
+  const THREAD_SCOPES = new Set(['scene', 'story']);
   const INFO_TYPES = new Set(['event', 'intention', 'belief', 'suspicion', 'hypothetical']);
   const CERTAINTY = new Set(['explicit', 'inferred', 'uncertain']);
   const KNOW_KINDS = new Set(['knows', 'suspects', 'believes']);
@@ -1125,6 +1128,7 @@
         return event || by === 'user' ? '' : 'needs something that happened';
       case 'addThread':
         if (!THREAD_KINDS.has(c.kind || 'goal')) return 'unknown kind "' + c.kind + '"';
+        if (c.scope && !THREAD_SCOPES.has(c.scope)) return 'unknown scope "' + c.scope + '"';
         if (c.level && !THREAD_LEVELS.has(c.level)) return 'unknown level "' + c.level + '"';
         if (!(c.owners || []).length || !c.owners.every((o) => ch(o))) return 'its owner is not a known character';
         if (!String(c.text || '').trim()) return 'no text';
@@ -1199,6 +1203,8 @@
       case 'rule':
         if (by !== 'user') return 'only you set rules';
         return String(c.text || '').trim() ? '' : 'no text';
+      case 'newScene':
+        return c.at >= ((s.scene || {}).at || 0) ? '' : 'before the current scene began';
       case 'secretText':
         if (by !== 'user') return 'only you reword a secret';
         return s.secrets[c.secret] && String(c.text || '').trim() ? '' : 'no such secret or no text';
@@ -1289,14 +1295,14 @@
       case 'leave': { const g = s.groups[c.group]; g.members = g.members.filter((m) => m !== c.char); return c.group; }
       case 'addThread': {
         const id = c.id && !s.threads[c.id] ? c.id : newId(s.threads, c.text);
-        s.threads[id] = mark({ id, kind: c.kind || 'goal', level: c.level || 'minor', owners: c.owners.slice(), text: String(c.text), status: 'active', openedAt: c.at, steps: [], type: c.type || 'event' });
+        s.threads[id] = mark({ id, kind: c.kind || 'goal', level: c.level || 'minor', scope: c.scope === 'scene' ? 'scene' : 'story', owners: c.owners.slice(), text: String(c.text), status: 'active', openedAt: c.at, steps: [], type: c.type || 'event' });
         return id;
       }
       case 'step': { const t = s.threads[c.thread]; t.steps.push({ at: c.at, text: String(c.text) }); if (t.status === 'waiting') t.status = 'active'; return c.thread; }
       case 'status': {
         const t = s.threads[c.thread];
         t.status = c.status;
-        if (CLOSED_STATUS.has(c.status)) { t.closedAt = c.at; t.how = String(c.how || ''); } else { delete t.closedAt; delete t.how; }
+        if (CLOSED_STATUS.has(c.status)) { t.closedAt = c.at; t.how = String(c.how || ''); } else { delete t.closedAt; delete t.how; if (by === 'user') t.scope = 'story'; }
         if (by === 'user') mark(t);
         return c.thread;
       }
@@ -1361,6 +1367,16 @@
       }
       case 'mc': s.mc = { id: c.char, by }; return c.char;
       case 'secretText': s.secrets[c.secret].text = String(c.text); s.secrets[c.secret].by = 'user'; return c.secret;
+      // A new scene (the time or place clearly changed): the threads that belonged to the scenes
+      // before it are over — closed as "ended with the scene", kept in the history.
+      case 'newScene': {
+        s.scene = { at: c.at, text: String(c.text || '') };
+        for (const t of Object.values(s.threads)) {
+          if (t.scope !== 'scene' || CLOSED_STATUS.has(t.status) || t.openedAt >= c.at || (t.by === 'user' && t.mode === 'locked')) continue;
+          t.status = 'ended'; t.closedAt = c.at; t.how = 'ended with the scene';
+        }
+        return c.at;
+      }
       case 'unknow': delete s.secrets[c.secret].knows[c.who]; return c.secret;
       case 'retext': { const t = s.threads[c.thread]; t.text = String(c.text); mark(t); return c.thread; }
       default: throw new Error('unknown change ' + c.op);
@@ -1403,6 +1419,8 @@
     if (c.certainty) c.certainty = syn('certainty', c.certainty);
     if (c.op === 'addChar' && c.kind) c.kind = syn('kind', c.kind);
     if (c.op === 'addThread' && c.kind) c.kind = syn('threadKind', c.kind);
+    if (c.op === 'addThread' && c.scope) c.scope = ({ moment: 'scene', now: 'scene', tonight: 'scene', current: 'scene', long: 'story', ongoing: 'story', future: 'story', later: 'story' })[String(c.scope).toLowerCase().trim()] || String(c.scope).toLowerCase().trim();
+    if (/^(scene|scenechange|scene_change|new_scene|newscene)$/i.test(c.op)) c.op = 'newScene';
     if (c.status) c.status = syn('status', c.status);
     if (c.field) c.field = syn('field', c.field);
     if (c.part && (c.op === 'view' || c.op === 'bond')) c.part = syn('part', c.part);
@@ -1589,8 +1607,8 @@
   const stateMode = (chat) => !!chat && chat.format === 'state';
   // The last release that changed how a story is read enough to make a rebuild worth it (raised only
   // for big changes, never small ones), and why — shown to stories built with an older version.
-  const REBUILD_FROM = '4.12.1';
-  const REBUILD_WHY = 'it records far more from each reply (older versions missed a lot in long rebuilds) and finds the main character from your own messages';
+  const REBUILD_FROM = '4.14.0';
+  const REBUILD_WHY = 'it records far more from each reply, finds the main character from your own messages, ends passing in-scene wants with their scene instead of leaving them open, and checks who knows each secret';
   const cmpVersion = (a, b) => { const x = String(a || '0').split('.').map(Number), y = String(b || '0').split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
   // A story whose memory an older reading built (the oldest version that read any reply still in it),
   // and the user has not put it off for this release.
@@ -1629,7 +1647,9 @@
       '- {"op":"view","from":"mira","to":"ren","part":"feelings|trust|thinks|intends","text":"..."}  how ONE character sees another (each side separately; they can differ).',
       '- {"op":"bond","a":"mira","b":"ren","part":"history|stands","text":"..."}  history: a key moment between them; stands: where things stand between them now.',
       '- {"op":"addGroup","id":"band","name":"The Band","members":["mira","ren"]}, {"op":"group","group":"band","part":"dynamic|roles|agreements|tensions|plans","text":"..."}, {"op":"join"|"leave","group":"band","char":"ren"}',
-      '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","text":"what they want or promised, with any day/time"}',
+      '- {"op":"newScene","text":"next morning, at his apartment"}  when a new scene begins: the time or the place clearly changes (the next day, someone leaves for somewhere else). Give it the reply it starts in.',
+      '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","scope":"scene|story","text":"what they want or promised, with any day/time"}',
+      '  scope (always give it): "scene" = a want or plan that only lives inside the current scene (what to do next tonight, a turn, food, a shower); it ends by itself with the scene. "story" = something meant beyond this scene (a date, a promise for later, a goal, a secret to keep); it stays open until it is done, fails or is called off.',
       '- {"op":"step","thread":"lantern-trip","text":"progress made"}  only for an existing thread, named by its id. What simply happens in a scene is not a step (it goes in the reply\'s note, or a moment if it matters).',
       '- {"op":"status","thread":"lantern-trip","status":"active|waiting|done|failed|cancelled","how":"...","quote":"exact words from that reply"}  done/failed/cancelled ONLY when it really happened (type "event"), with a quote copied exactly from the reply.',
       '- {"op":"addSecret","id":"the-letter","owner":"mira","knowers":["ren"],"text":"..."}  (knowers: the others who already know it, e.g. who was there), {"op":"knows","secret":"the-letter","who":"ren","kind":"knows|suspects|believes","how":"...","quote":"exact words","belief":"what they wrongly believe (for believes)"}  "knows" needs a quote.',
@@ -1640,7 +1660,7 @@
       '',
       'Rules:',
       '- Only what the new replies show. Never invent. Leave anything unknown out (no empty or guessed fields).',
-      '- Nothing closes because it was not mentioned. A suggestion ("maybe we should…") or plan is not an event.',
+      '- Nothing closes because it was not mentioned (a scene thread ends with its scene). A suggestion ("maybe we should…") or plan is not an event.',
       '- One odd reaction is a moment, not a personality trait. For a trait, certainty "explicit" means the story states it outright; "inferred" means you concluded it from how they acted (it then counts once another reply shows it too).',
       '- Use the existing IDs; never add something the state already has (update it instead).',
       '- The user\'s own character is a character like the others.',
@@ -1669,7 +1689,8 @@
     if (Object.keys(s.groups).length) { L.push('', 'GROUPS'); for (const g of Object.values(s.groups)) L.push('- [' + g.id + '] ' + g.name + ': ' + g.members.join(', ') + Object.entries(g.parts).map(([p, xs]) => '; ' + p + ': ' + xs.slice(-2).map((x) => x.text).join(' / ')).join('')); }
     const threads = Object.values(s.threads);
     L.push('', 'OPEN THREADS');
-    for (const t of threads.filter((x) => !CLOSED_STATUS.has(x.status))) L.push('- [' + t.id + '] ' + t.owners.join(', ') + ' · ' + t.kind + ', ' + t.level + ', ' + threadStatus(t, now) + ' · ' + t.text + (t.steps.length ? ' (latest: ' + t.steps[t.steps.length - 1].text + ')' : ''));
+    if (s.scene) L.push('(the current scene began in reply ' + s.scene.at + (s.scene.text ? ': ' + s.scene.text : '') + ')');
+    for (const t of threads.filter((x) => !CLOSED_STATUS.has(x.status))) L.push('- [' + t.id + '] ' + t.owners.join(', ') + ' · ' + t.kind + ', ' + t.level + ', ' + (t.scope === 'scene' ? 'this scene only, ' : '') + threadStatus(t, now) + ' · ' + t.text + (t.steps.length ? ' (latest: ' + t.steps[t.steps.length - 1].text + ')' : ''));
     const closed = threads.filter((x) => CLOSED_STATUS.has(x.status)).sort((a, b) => b.closedAt - a.closedAt).slice(0, 40);
     if (closed.length) { L.push('', 'RECENTLY CLOSED THREADS (do not add again)'); for (const t of closed) L.push('- [' + t.id + '] ' + t.status + ': ' + t.text); }
     if (Object.keys(s.secrets).length) {
@@ -1686,7 +1707,7 @@
   // DeepSeek's strict tool format: the API itself only lets through answers that fit it (every
   // change has a reply number; kinds, fields and statuses are only the allowed words). One flat
   // change shape with every field (strict mode needs them all); unused fields are "" or [].
-  const STRICT_OPS = ['addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
+  const STRICT_OPS = ['newScene', 'addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
   const enumOf = (xs) => ({ type: 'string', enum: [''].concat(xs) });
   function strictTool() {
     const str = { type: 'string' };
@@ -1700,7 +1721,7 @@
         kind: enumOf([...CHAR_KINDS, ...THREAD_KINDS, ...KNOW_KINDS, 'thread', 'char']),
         char: str, people: strs, field: enumOf([...CHAR_FIELDS]), item: str, text: str,
         from: str, to: str, into: str, part: enumOf([...VIEW_PARTS, 'history', 'stands', ...GROUP_PARTS, 'impact', 'consequence', 'resolution', 'lingering']),
-        group: str, thread: str, status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]),
+        group: str, thread: str, status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]), scope: enumOf([...THREAD_SCOPES]),
         how: str, quote: str, secret: str, belief: str, moment: str, impact: str, consequence: str, key: str,
       },
     };
@@ -1885,6 +1906,8 @@
       '- Update or drop what these replies show is no longer true (where people are, feelings, likes, relationships).',
       '- Close a thread only if these replies show it was done, failed or cancelled (with a quote). A thread nobody mentions stays open.',
       '- Fix a wrong owner, a wrong group description, or text written as an id.',
+      '- Check EVERY secret\'s "who knows" against these replies: whoever was there when it came out, was told it, overheard it or worked it out now knows it (a "knows" with a quote); whoever only guesses suspects it. Never take anyone off a secret.',
+      '- Check that each new scene (the time or place clearly changed) is marked with newScene in the reply it starts; threads that only lived in an earlier scene then end by themselves.',
       'Every change\'s "at" is the reply (from these) that shows it. Only changes; "notes" stays empty. If nothing needs fixing, answer with no changes.',
     ].join('\n');
   }
@@ -8975,7 +8998,7 @@
       case 'drop': return nm(c.char) + ' — ' + (STATE_LABEL[c.field] || c.field) + ' no longer true';
       case 'view': return nm(c.from) + ' towards ' + nm(c.to) + ' (' + c.part + '): ' + t(c.text);
       case 'bond': return nm(c.a) + ' & ' + nm(c.b) + ' (' + c.part + '): ' + t(c.text);
-      case 'addThread': return 'new thread: ' + t(c.text);
+      case 'addThread': return 'new thread' + (c.scope === 'scene' ? ' (this scene)' : '') + ': ' + t(c.text);
       case 'step': return 'progress (' + c.thread + '): ' + t(c.text);
       case 'status': return c.thread + ' → ' + c.status + (c.how ? ': ' + t(c.how) : '');
       case 'retext': return c.thread + ' reworded: ' + t(c.text);
@@ -8989,6 +9012,7 @@
       case 'romance': return nm(c.char) + (c.on ? ' marked' : ' no longer marked') + ' as a romantic interest' + (c.by === 'user' ? '' : ' (suggested)');
       case 'mc': return nm(c.char) + ' is the main character' + (c.by === 'user' ? '' : ' (suggested)');
       case 'secretText': return 'secret ' + c.secret + ' reworded: ' + t(c.text);
+      case 'newScene': return 'new scene' + (c.text ? ': ' + t(c.text) : '');
       case 'unknow': return nm(c.who) + ' taken off secret ' + c.secret;
       case 'ruleDrop': return 'rule removed: ' + t(c.text);
       default: return c.op + ' ' + t(c.text || c.name || '');

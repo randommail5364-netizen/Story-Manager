@@ -346,6 +346,23 @@ test('the same plan of a group that includes the other\'s people merges (owners 
   assert.strictEqual(c.state.chars.ana.fields.likes[0].text, 'likes being cooked for');
 });
 
+test('scenes: a thread that only lives in its scene ends by itself when a new scene begins; story threads stay open; a rewind undoes it', () => {
+  const c = story(['They plan to get food after this.', 'Still at the dorm.', 'Next morning at his place.', 'x']);
+  c.apply(cast('Ana', 'Bo').concat([
+    { op: 'addThread', id: 'food', owners: ['ana'], text: 'get food after this', scope: 'scene', at: 1 },
+    { op: 'addThread', id: 'dinner', owners: ['ana', 'bo'], text: 'dinner at her parents next week', scope: 'story', at: 1 },
+    { op: 'addThread', id: 'old', owners: ['bo'], text: 'a want with no scope given', at: 1 }]));
+  c.apply([{ op: 'newScene', text: 'next morning', at: 3 }, { op: 'addThread', id: 'coffee', owners: ['ana'], text: 'make coffee', scope: 'scene', at: 3 }]);
+  const th = c.state.threads;
+  assert.strictEqual(th.food.status, 'ended');
+  assert.strictEqual(th.food.closedAt, 3);
+  assert.strictEqual(th.dinner.status, 'active', 'a story thread is never closed by a new scene');
+  assert.strictEqual(th.old.status, 'active', 'no scope means the story');
+  assert.strictEqual(th.coffee.status, 'active', 'a thread of the new scene stays open');
+  lib.rewindState(c, 3);
+  assert.strictEqual(c.state.threads.food.status, 'active', 'going back before the scene change opens it again');
+});
+
 test('naming a new trait (its ID and text) adds it', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));

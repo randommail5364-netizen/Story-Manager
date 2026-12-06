@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.12.1
+// @version      4.13.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1587,6 +1587,18 @@
   const STATE_CHUNK_CHARS = 25000;
   const STATE_REPLIES = 5;
   const stateMode = (chat) => !!chat && chat.format === 'state';
+  // The last release that changed how a story is read enough to make a rebuild worth it (raised only
+  // for big changes, never small ones), and why — shown to stories built with an older version.
+  const REBUILD_FROM = '4.12.1';
+  const REBUILD_WHY = 'it records far more from each reply (older versions missed a lot in long rebuilds) and finds the main character from your own messages';
+  const cmpVersion = (a, b) => { const x = String(a || '0').split('.').map(Number), y = String(b || '0').split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
+  // A story whose memory an older reading built (the oldest version that read any reply still in it),
+  // and the user has not put it off for this release.
+  function rebuildDue(chat) {
+    if (!stateMode(chat) || chat.awaitingRebuild || !chat.log.length || busy[chat.id]) return false;
+    if (chat.rebuildPutOff === REBUILD_FROM) return false;
+    return chat.log.some((e) => cmpVersion(e.v || '0', REBUILD_FROM) < 0);
+  }
   // A story saved by the old version (Classic or Facts): it becomes a State story that waits for
   // "Rebuild from whole chat"; until then nothing is read into it and its pinned message stays.
   function toStateChat(chat) {
@@ -8022,6 +8034,8 @@
     .fab .dot { position: absolute; top: 2px; right: 2px; width: 12px; height: 12px; border-radius: 50%; border: 2px solid #fff; display: none; }
     .fab.busy .dot { display: block; background: #f5b400; animation: pulse 1s infinite; }
     .fab.err .dot { display: block; background: #e5484d; }
+    .fab.rebuild .dot { display: block; background: #f5a524; }
+    .fab.rebuild .dot::after { content: '↻'; position: absolute; inset: -3px 0 0 0; font-size: 10px; line-height: 14px; text-align: center; color: #fff; }
     .fab.off { background: #777; }
     @keyframes pulse { 50% { opacity: .3; } }
     .panel { position: fixed; z-index: 2147483647; inset: 10px; max-width: 560px; margin: 0 auto; background: #16161d; color: #ececf1;
@@ -8163,6 +8177,7 @@
     const chat = currentId && chats[currentId];
     ui.fab.classList.toggle('busy', !!(currentId && busy[currentId]));
     ui.fab.classList.toggle('err', !!(chat && chat.lastError && !busy[currentId]));
+    ui.fab.classList.toggle('rebuild', !!(chat && !chat.lastError && rebuildDue(chat)));
     ui.fab.classList.toggle('off', !!(chat && !chat.enabled));
   }
 
@@ -8544,6 +8559,9 @@
           ' ', el('button', { class: 'btn', onclick: () => { stopRequested[chat.id] = true; toast('Stopping after the current request…'); } }, '■ Stop')) : null,
         !isBusy && chat.backlog ? el('div', { class: 'error' }, '⚠ ' + chat.backlog.messages + ' messages are not in the memory yet (about ' +
           chat.backlog.requests + ' requests). Tap "Update now" to read them.') : null,
+        rebuildDue(chat) ? el('div', { class: 'error' }, '↻ This story was built with an older Story Manager. Rebuilding reads it again with v' + REBUILD_FROM + ': ' + REBUILD_WHY + '. ',
+          el('button', { class: 'btn primary', onclick: () => runNow(true) }, 'Rebuild now'), ' ',
+          el('button', { class: 'btn', onclick: async () => { chat.rebuildPutOff = REBUILD_FROM; await saveChat(chat); renderPanel(true); setStatus(); } }, 'Not now')) : null,
         stateMode(chat) && !isWriter(chat) ? el('div', { class: 'hint' }, '📱 You last wrote this story on another device: that one reads new replies, and this one shows the synced copy. Writing a message here (or Update now) makes this the device that updates it.') : null,
         // The last error, until an update finishes — or until dismissed; one from an older version says so.
         chat.lastError ? el('div', { class: 'error' }, '⚠ ' + chat.lastError + (stateMode(chat) && chat.lastErrorV !== SM_VERSION ? ' (from an older version of Story Manager)' : '') + ' ',

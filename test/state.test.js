@@ -358,10 +358,11 @@ test('naming a new trait (its ID and text) adds it', () => {
 const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---------------------------------------------------------------------------\n  // Memory injection'));
 const pipe = new Function('stub', core + `
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
+  const busy = {};
   const makeChapter = (...a) => stub.makeChapter(...a);
   const SM_VERSION = '9.9.9';
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -795,6 +796,19 @@ test2('the MC suggestion is told who "I" is from the user\'s own messages, and t
   assert(/THE USER'S FIRST MESSAGE[\s\S]*Me and Mira at the lake/.test(asked) && /NEWEST MESSAGES[\s\S]*I kiss her/.test(asked), asked);
   assert.strictEqual(chat.state.mc.id, 'ren');
   assert(chat.state.chars.mira.romance && !chat.state.chars.ren.romance);
+});
+
+test2('"rebuild recommended": only when a reply in the story was read before the last big change, and not once put off', () => {
+  const chat = Object.assign(newStory(), { id: 'c', format: 'state', log: [{ id: 'a', at: 1, v: P.REBUILD_FROM }, { id: 'b', at: 2, v: P.REBUILD_FROM }] });
+  assert(!P.rebuildDue(chat), 'all read with the current reading');
+  chat.log[0].v = '4.10.0';
+  assert(P.rebuildDue(chat));
+  chat.log[0].v = '';
+  assert(P.rebuildDue(chat), 'read by a version that did not record itself');
+  chat.rebuildPutOff = P.REBUILD_FROM;
+  assert(!P.rebuildDue(chat), 'Not now hides it until the next big change');
+  chat.rebuildPutOff = '4.0.0';
+  assert(P.rebuildDue(chat));
 });
 
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----

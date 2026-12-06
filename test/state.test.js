@@ -422,11 +422,29 @@ test2('the keeper sees the state with its IDs: open threads, closed ones not to 
   assert(/OPEN THREADS\n- \[forger\]/.test(v) && /RECENTLY CLOSED[\s\S]*\[tea\] done/.test(v) && /\[past\] ren: he was a thief · ren/.test(v));
 });
 
-test2('chunks: in order, at most 20 replies and the size limit each', () => {
-  const items = Array.from({ length: 45 }, (_, i) => ({ id: 'a' + i, text: 'x'.repeat(1000) }));
-  assert.deepStrictEqual(P.stateChunks(items).map((c) => c.length), [20, 20, 5]);
-  const big = Array.from({ length: 5 }, (_, i) => ({ id: 'b' + i, text: 'x'.repeat(25000) }));
+test2('requests sized by what one answer can hold: at most 5 replies or 25,000 characters each, in order', () => {
+  const items = Array.from({ length: 12 }, (_, i) => ({ id: 'a' + i, text: 'x'.repeat(1000) }));
+  assert.deepStrictEqual(P.stateChunks(items).map((c) => c.length), [5, 5, 2]);
+  const big = Array.from({ length: 5 }, (_, i) => ({ id: 'b' + i, text: 'x'.repeat(12000) }));
   assert.deepStrictEqual(P.stateChunks(big).map((c) => c.length), [2, 2, 1]);
+});
+
+test2('an answer cut off by the length limit is split and asked again, in order; nothing from the cut answer is kept', async () => {
+  const chat = newStory();
+  const prev = stub.callLLM;
+  const seen = [];
+  stub.callLLM = async (system, user, slot, opts) => {
+    const reps = (user.match(/^\[R(\d+)\]$/gm) || []).map((x) => Number(x.slice(2, -1)));
+    seen.push(reps);
+    if (reps.length > 1) { opts.finish = 'length'; return '{"notes":[],"changes":[{"op":"addChar","id":"half'; }
+    return JSON.stringify({ notes: [{ reply: reps[0], text: 'r' + reps[0] }], changes: [{ op: 'addChar', id: 'p' + reps[0], name: 'P' + reps[0], at: reps[0] }] });
+  };
+  try {
+    await P.readIntoState(chat, [1, 2, 3].map((n) => ({ id: 'a' + n, at: n, text: 'x' })));
+    assert.deepStrictEqual(seen, [[1, 2, 3], [1, 2], [1], [2], [3]]);
+    assert.deepStrictEqual(chat.log.map((e) => e.at), [1, 2, 3]);
+    assert.deepStrictEqual(Object.keys(chat.state.chars).sort(), ['p1', 'p2', 'p3']);
+  } finally { stub.callLLM = prev; }
 });
 
 test2('the replies of a chat: the greeting is not one; each has the user message before it (without the memory block)', () => {
@@ -765,6 +783,18 @@ test2('pacing by amount of story: a chapter after 5 replies or 40,000 characters
   await P.reviewState(chat, raw, 3, 1);
   assert.strictEqual(stub.asked.length - before, 3);
   assert.deepStrictEqual(chat.reviewEnds, [3]);
+});
+
+test2('the MC suggestion is told who "I" is from the user\'s own messages, and the MC is never marked as their own romantic interest', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  stub.answers.push(JSON.stringify({ mc: 'Ren', romantic: ['Mira', 'Ren'] }));
+  await P.suggestRoles(chat, [{ role: 'user', text: 'Me and Mira at the lake. I take her hand.' }, { role: 'assistant', text: 'x' }, { role: 'user', text: 'I kiss her.' }]);
+  const asked = stub.asked[stub.asked.length - 1];
+  assert(/THE USER'S FIRST MESSAGE[\s\S]*Me and Mira at the lake/.test(asked) && /NEWEST MESSAGES[\s\S]*I kiss her/.test(asked), asked);
+  assert.strictEqual(chat.state.mc.id, 'ren');
+  assert(chat.state.chars.mira.romance && !chat.state.chars.ren.romance);
 });
 
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----

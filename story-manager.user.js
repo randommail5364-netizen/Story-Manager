@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.12.0
+// @version      4.12.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1581,8 +1581,11 @@
   // ---------------------------------------------------------------------------
   // How much story one request reads (a rebuild reads many replies per request; the keeper
   // must also be able to write all their changes back, so a request holds at most STATE_REPLIES).
-  const STATE_CHUNK_CHARS = 60000;
-  const STATE_REPLIES = 20;
+  // One answer can hold only so many changes (DeepSeek writes at most ~8,000 tokens, and each change
+  // in the strict format carries every field), so a request reads only as much story as its changes
+  // fit in. An answer cut off by that limit is split and asked again (see readIntoState).
+  const STATE_CHUNK_CHARS = 25000;
+  const STATE_REPLIES = 5;
   const stateMode = (chat) => !!chat && chat.format === 'state';
   // A story saved by the old version (Classic or Facts): it becomes a State story that waits for
   // "Rebuild from whole chat"; until then nothing is read into it and its pinned message stays.
@@ -1764,7 +1767,17 @@
   async function readIntoState(chat, items, slot = 0) {
     const first = items[0].at, last = items[items.length - 1].at;
     const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nNEW REPLIES (' + (first === last ? 'R' + first : 'R' + first + '–R' + last) + '):\n<<<\n' + repliesText(items) + '\n>>>\n\nAnswer with the JSON now.';
-    const { r, ans, run } = await askChanges(chat, stateSystem(), user, items, slot);
+    let got;
+    try { got = await askChanges(chat, stateSystem(), user, items, slot); }
+    catch (e) {
+      if (!e.cutOff) throw e;
+      // Too much for one answer: the two halves, in order, each against the state the first left.
+      const half = Math.ceil(items.length / 2);
+      const a = await readIntoState(chat, items.slice(0, half), slot);
+      const b = await readIntoState(chat, items.slice(half), slot);
+      return { accepted: a.accepted.concat(b.accepted), rejected: a.rejected.concat(b.rejected), repeated: a.repeated.concat(b.repeated), log: a.log.concat(b.log) };
+    }
+    const { r, ans, run } = got;
     for (const it of items) {
       const note = ans.notes.find((x) => Number(x.reply) === it.at);
       chat.log.push(Object.assign({ id: it.id, at: it.at, text: String((note && note.text) || '').trim() || '(no note)', folded: true, run, len: (it.prompt || '').length + it.text.length }, SM_VERSION ? { v: SM_VERSION } : {}));
@@ -1787,14 +1800,22 @@
       const strict = useStrict();
       const again = attempt ? '\n\n(Your last answer could not be read: ' + err + '.' + (strict ? ')' : ' Answer with valid JSON only.)') : '';
       let out;
+      const callOpts = strict ? { tool: strictTool() } : { json: true };
       try {
-        out = await callLLM(system + (strict ? STRICT_NOTE : ''), user + again, slot, strict ? { tool: strictTool() } : { json: true });
+        out = await callLLM(system + (strict ? STRICT_NOTE : ''), user + again, slot, callOpts);
       } catch (e) {
         // The strict format refused (an old or other API): plain JSON from now on.
         if (strict && /HTTP (400|404|422)\b/.test(String(e.message || e)) && !e.stopped) { strictBroken = true; attempt--; err = 'strict format not available'; continue; }
         throw e;
       }
       checkStop();
+      // Cut off by the answer-length limit: its changes are incomplete. With several replies the
+      // request is split (readIntoState); a single reply is asked once more.
+      if (callOpts.finish === 'length') {
+        if (items.length > 1) throw Object.assign(new Error('the answer was cut off (too many changes for one answer)'), { cutOff: true });
+        err = 'your answer was cut off by the length limit; give only the most important changes';
+        continue;
+      }
       try {
         ans = parseStateAnswer(out);
         if (strict) ans.changes = ans.changes.map(fromStrict);
@@ -1873,7 +1894,14 @@
       const last = items[items.length - 1].at;
       const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\n' + (story ? 'THE STORY SO FAR, BY CHAPTER:\n<<<\n' + story + '\n>>>\n\n' : '') +
         'THE REPLIES TO REVIEW (R' + items[0].at + '–R' + last + '):\n<<<\n' + repliesText(items) + '\n>>>\n\nReview the state against them now.';
-      ({ r } = await askChanges(chat, reviewSystem(), user, items));
+      try { ({ r } = await askChanges(chat, reviewSystem(), user, items)); }
+      catch (e) {
+        if (!e.cutOff) throw e;
+        // Too many fixes for one answer: the part is reviewed in two halves.
+        const half = Math.ceil(items.length / 2);
+        parts.splice(parts.indexOf(items) + 1, 0, items.slice(0, half), items.slice(half));
+        continue;
+      }
       reportChanges(chat, 'review of replies ' + items[0].at + '–' + last, r);
     }
     chat.reviewAt = upto;
@@ -2006,7 +2034,7 @@
       await chapters;
       if (chapterError) throw chapterError;
       if (chat.rolesAt == null || (chat.reviewAt || 0) > chat.rolesAt) {
-        try { await job('check', 'Suggested who the main character and the romantic interests are', () => suggestRoles(chat)); await saveChat(chat); } catch (e) { if (e.stopped) throw e; }
+        try { await job('check', 'Suggested who the main character and the romantic interests are', () => suggestRoles(chat, msgs)); await saveChat(chat); } catch (e) { if (e.stopped) throw e; }
       }
       try { await writeStatePortraits(chat, job); } catch (e) { if (e.stopped) throw e; } // (a failed portrait does not stop the update)
       const lastIdeas = chat.directorIdeas || {};
@@ -2159,7 +2187,7 @@
   }
   // Who the manager thinks the main character (the user's) and the romantic interests are — a
   // suggestion the user can fix; what the user set is never changed.
-  async function suggestRoles(chat) {
+  async function suggestRoles(chat, msgs) {
     const s = chat.state;
     const people = Object.values(s.chars).filter((c) => c.kind === 'person');
     if (people.length < 2) return null;
@@ -2168,15 +2196,25 @@
     const list = people.sort((a, b) => (n[b.id] || 0) - (n[a.id] || 0)).map((c) => '- ' + c.name + ' (' + (n[c.id] || 0) + ' changes)' +
       Object.entries(c.views).map(([o, v]) => '; towards ' + (s.chars[o] ? s.chars[o].name : o) + ': ' + Object.entries(v).map(([p, x]) => p + ' ' + x.text).join(', ')).join('')).join('\n');
     const cast = ((chat.setupCast && chat.setupCast.cast) || []).map((c) => c.name + (c.main ? ' (main)' : '')).join(', ');
-    const out = await callLLM('You read a story\'s characters and say who the user\'s own character is (the main character, MC: the one the user plays, usually the one the story follows and everything revolves around) and who are that character\'s romantic interests (girlfriends, boyfriends, partners, spouses, lovers, love interests; not friends or family). Answer with JSON only: {"mc":"Name","romantic":["Name"]}',
-      'CHARACTERS (most involved first, with how each sees the others):\n<<<\n' + list + '\n>>>\n' + (cast ? '\nTHE CAST FROM THE USER\'S FIRST MESSAGE: ' + cast + '\n' : '') + '\nWho is the MC, and who are the MC\'s romantic interests?', 0, { json: true });
+    // Who "I" is: the user writes as their character, so their own messages (the first one, which
+    // sets the story up, and the newest ones) show who the MC is.
+    const mine = (msgs || []).filter((m) => m.role === 'user').map((m) => String(m.text || '').replace(MEM_BLOCK_RE, '').trim()).filter(Boolean);
+    const first = (chat.setupCast && chat.setupCast.text) || mine[0] || '';
+    const recent = mine.slice(-8);
+    const userSide = (first ? 'THE USER\'S FIRST MESSAGE (it sets the story up):\n<<<\n' + first.slice(0, 3000) + '\n>>>\n' : '') +
+      (recent.length ? 'THE USER\'S NEWEST MESSAGES:\n<<<\n' + recent.map((t) => '- ' + t.slice(0, 400)).join('\n') + '\n>>>\n' : '');
+    const out = await callLLM('You read a story\'s characters and say who the user\'s own character is (the main character, MC) and who are that character\'s romantic interests (girlfriends, boyfriends, partners, spouses, lovers, love interests; not friends or family). ' +
+      'The MC is the character the USER plays: the user\'s own messages speak as them ("I", "me", "my") — so whoever "I" is in the user\'s messages is the MC, even if another character appears in the story more. The MC is never one of their own romantic interests. Answer with JSON only: {"mc":"Name","romantic":["Name"]}',
+      userSide + '\nCHARACTERS (most involved first, with how each sees the others):\n<<<\n' + list + '\n>>>\n' + (cast ? '\nTHE CAST FROM THE USER\'S FIRST MESSAGE: ' + cast + '\n' : '') + '\nWho is the MC (the character the user writes as), and who are the MC\'s romantic interests?', 0, { json: true });
     const t = String(out || '');
     const j = JSON.parse(t.slice(t.indexOf('{'), t.lastIndexOf('}') + 1));
     const changes = [];
     if (j.mc) changes.push({ op: 'mc', char: j.mc });
     const want = new Set((Array.isArray(j.romantic) ? j.romantic : []).map((x) => normText(x)));
+    const mcRef = j.mc ? normText(j.mc) : '';
     for (const c of people) {
-      const yes = [c.name].concat(c.aliases).some((x) => want.has(normText(x)));
+      const isMc = mcRef && [c.name].concat(c.aliases).some((x) => normText(x) === mcRef);
+      const yes = !isMc && [c.name].concat(c.aliases).some((x) => want.has(normText(x)));
       if (yes && !c.romance) changes.push({ op: 'romance', char: c.id, on: true });
       if (!yes && c.romance && c.romanceBy !== 'user') changes.push({ op: 'romance', char: c.id, on: false });
     }
@@ -2835,6 +2873,7 @@
       }, { model, max_tokens: 8192, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], tools: [opts.tool], tool_choice: { type: 'function', function: { name: opts.tool.function.name } } });
       const m = d.choices && d.choices[0] && d.choices[0].message;
       const call = m && m.tool_calls && m.tool_calls[0];
+      opts.finish = d.choices && d.choices[0] && d.choices[0].finish_reason;
       return call && call.function ? call.function.arguments || '' : (m && m.content) || '';
     }
     if (s.provider === 'openai') {
@@ -2843,6 +2882,7 @@
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + s.apiKey,
       }, Object.assign({ model, max_tokens: 8192, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }, opts.json ? { response_format: { type: 'json_object' } } : {}));
+      opts.finish = d.choices && d.choices[0] && d.choices[0].finish_reason;
       return (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '';
     }
     if (s.provider === 'gemini') {

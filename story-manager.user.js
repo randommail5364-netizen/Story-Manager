@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.17.0
+// @version      4.18.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1080,6 +1080,44 @@
     const n = ((s.clock || {}).day || 1) - storyDayOf(s, at);
     return n <= 0 ? 'today' : n === 1 ? 'yesterday' : n < 14 ? n + ' days ago' : n < 60 ? Math.round(n / 7) + ' weeks ago' : Math.round(n / 30) + ' months ago';
   }
+  // ---- The schedule: when a thread is due (code works out due today / overdue / upcoming) ----
+  const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const REPEATS = new Set(['daily', 'weekly']);
+  const SCHEDULE_KEYS = ['dueDate', 'inDays', 'within', 'repeat', 'weekday', 'condition'];
+  // The due fields a change gives, turned into the thread's schedule (at the clock as it is now).
+  function makeDue(s, c, old) {
+    const cl = s.clock || { day: 1 };
+    const d = Object.assign({}, old || {});
+    if (c.dueDate) { d.date = c.dueDate; d.day = cl.date ? cl.day + daysBetween(cl.date, c.dueDate) : null; delete d.condition; }
+    if (Number(c.inDays) > 0) { d.day = cl.day + Number(c.inDays); d.date = cl.date ? addDays(cl.date, Number(c.inDays)) : null; delete d.condition; }
+    if (Number(c.within) > 0) { d.day = cl.day + Number(c.within); d.date = cl.date ? addDays(cl.date, Number(c.within)) : null; d.deadline = true; delete d.condition; }
+    if (c.repeat) d.repeat = c.repeat;
+    if (c.weekday) d.weekday = c.weekday;
+    if (c.condition) d.condition = String(c.condition);
+    return d;
+  }
+  // When a thread is due, against the clock now: { when: text, state: 'today'|'overdue'|'soon'|'later'|'waiting', days }.
+  function dueStatus(s, t) {
+    const d = t.due;
+    if (!d) return null;
+    const cl = s.clock || { day: 1 };
+    const dateOf = (n) => (cl.date ? addDays(cl.date, n) : null);
+    const label = (n) => { const dt = dateOf(n); return dt ? weekday(dt) + ' ' + Number(dt.slice(8)) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(dt.slice(5, 7)) - 1] : 'story day ' + (cl.day + n); };
+    if (d.repeat === 'daily') return { when: 'every day', state: 'today', days: 0 };
+    if (d.repeat === 'weekly') {
+      const wd = d.weekday || (d.date ? weekday(d.date) : null);
+      if (!wd) return { when: 'every week', state: 'later', days: null };
+      if (!cl.date) return { when: 'every ' + wd, state: 'later', days: null };
+      const n = (WEEKDAYS.indexOf(wd) - new Date(cl.date + 'T00:00:00Z').getUTCDay() + 7) % 7;
+      return { when: 'every ' + wd + (n === 0 ? ' — today' : n === 1 ? ' — tomorrow' : ' — next ' + label(n)), state: n === 0 ? 'today' : n <= 2 ? 'soon' : 'later', days: n };
+    }
+    const day = d.day != null ? d.day : d.date && cl.date ? cl.day + daysBetween(cl.date, d.date) : null;
+    if (day == null) return d.condition ? { when: 'once ' + d.condition, state: 'waiting', days: null } : d.date ? { when: 'on ' + d.date, state: 'later', days: null } : null;
+    const n = day - cl.day;
+    if (n === 0) return { when: (d.deadline ? 'deadline ' : 'due ') + 'today', state: 'today', days: 0 };
+    if (n < 0) return { when: (-n) + (n === -1 ? ' day' : ' days') + ' overdue (outcome unknown)', state: 'overdue', days: n };
+    return { when: d.deadline ? 'within ' + (n === 1 ? '1 day' : n + ' days') + ' (by ' + label(n) + ')' : (n === 1 ? 'tomorrow' : 'in ' + n + ' days') + ' (' + label(n) + ')', state: n <= 3 ? 'soon' : 'later', days: n };
+  }
   // The clock in words: "Saturday 14 June 2025, late morning (story day 47)".
   function clockText(s) {
     const c = s.clock || {};
@@ -1178,7 +1216,15 @@
         if (!s.groups[c.group]) return 'no such group';
         if (!ch(c.char)) return 'no such character';
         return event || by === 'user' ? '' : 'needs something that happened';
+      case 'schedule':
+        if (!s.threads[c.thread]) return 'no such thread';
+        if (s.threads[c.thread].by === 'user' && s.threads[c.thread].mode === 'locked' && by !== 'user') return 'locked by you';
+        // falls through to the schedule's own checks
       case 'addThread':
+        if (c.dueDate && !isDate(c.dueDate)) return 'not a date (YYYY-MM-DD)';
+        if (c.repeat && !REPEATS.has(c.repeat)) return 'unknown repeat "' + c.repeat + '"';
+        if (c.weekday && !WEEKDAYS.includes(c.weekday)) return 'unknown weekday "' + c.weekday + '"';
+        if (c.op === 'schedule') return SCHEDULE_KEYS.some((k) => c[k]) ? '' : 'no schedule given';
         if (!THREAD_KINDS.has(c.kind || 'goal')) return 'unknown kind "' + c.kind + '"';
         if (c.scope && !THREAD_SCOPES.has(c.scope)) return 'unknown scope "' + c.scope + '"';
         if (c.level && !THREAD_LEVELS.has(c.level)) return 'unknown level "' + c.level + '"';
@@ -1365,8 +1411,10 @@
       case 'addThread': {
         const id = c.id && !s.threads[c.id] ? c.id : newId(s.threads, c.text);
         s.threads[id] = mark({ id, kind: c.kind || 'goal', level: c.level || 'minor', scope: c.scope === 'scene' ? 'scene' : 'story', owners: c.owners.slice(), text: String(c.text), status: 'active', openedAt: c.at, steps: [], type: c.type || 'event' });
+        if (SCHEDULE_KEYS.some((k) => c[k])) s.threads[id].due = makeDue(s, c);
         return id;
       }
+      case 'schedule': { const t = s.threads[c.thread]; t.due = makeDue(s, c, t.due); return c.thread; }
       case 'step': { const t = s.threads[c.thread]; t.steps.push({ at: c.at, text: String(c.text) }); if (t.status === 'waiting') t.status = 'active'; return c.thread; }
       case 'status': {
         const t = s.threads[c.thread];
@@ -1509,6 +1557,10 @@
     if (c.certainty) c.certainty = syn('certainty', c.certainty);
     if (c.op === 'addChar' && c.kind) c.kind = syn('kind', c.kind);
     if (c.op === 'addThread' && c.kind) c.kind = syn('threadKind', c.kind);
+    if ((c.op === 'addThread' || c.op === 'schedule') && c.weekday) { const w = String(c.weekday).trim().toLowerCase(); c.weekday = WEEKDAYS.find((d) => d.toLowerCase().startsWith(w.slice(0, 3))) || c.weekday; }
+    if ((c.op === 'addThread' || c.op === 'schedule') && c.repeat) c.repeat = ({ 'every day': 'daily', day: 'daily', week: 'weekly', 'every week': 'weekly' })[String(c.repeat).toLowerCase().trim()] || String(c.repeat).toLowerCase().trim();
+    for (const k of ['inDays', 'within']) if (c[k] != null) c[k] = Number(c[k]);
+    if (/^(when|due|reschedule|setdue|set_due)$/i.test(c.op)) c.op = 'schedule';
     if (c.op === 'addThread' && c.scope) c.scope = ({ moment: 'scene', now: 'scene', tonight: 'scene', current: 'scene', long: 'story', ongoing: 'story', future: 'story', later: 'story' })[String(c.scope).toLowerCase().trim()] || String(c.scope).toLowerCase().trim();
     if (/^(scene|scenechange|scene_change|new_scene|newscene)$/i.test(c.op)) c.op = 'newScene';
     if (/^(timechange|time_change|clock|timeskip|time_skip)$/i.test(c.op)) c.op = 'time';
@@ -1705,8 +1757,8 @@
   const stateMode = (chat) => !!chat && chat.format === 'state';
   // The last release that changed how a story is read enough to make a rebuild worth it (raised only
   // for big changes, never small ones), and why — shown to stories built with an older version.
-  const REBUILD_FROM = '4.17.0';
-  const REBUILD_WHY = 'it records far more from each reply, finds the main character from your own messages, ends passing in-scene wants with their scene instead of leaving them open, and checks who knows each secret, and keeps a story clock (days, dates, how long ago things happened)';
+  const REBUILD_FROM = '4.18.0';
+  const REBUILD_WHY = 'it records far more from each reply, finds the main character from your own messages, ends passing in-scene wants with their scene instead of leaving them open, and checks who knows each secret, and keeps a story clock (days, dates, how long ago things happened) and a schedule (what is due, upcoming or overdue)';
   const cmpVersion = (a, b) => { const x = String(a || '0').split('.').map(Number), y = String(b || '0').split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
   // A story whose memory an older reading built (the oldest version that read any reply still in it),
   // and the user has not put it off for this release.
@@ -1750,6 +1802,8 @@
       '- {"op":"time","kind":"flashback"}  a memory or flashback: the clock does not move. Never give an advance for something remembered or told about the past.',
       '- {"op":"newScene","text":"next morning, at his apartment"}  when a new scene begins: the time or the place clearly changes (the next day, someone leaves for somewhere else). Give it the reply it starts in.',
       '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","scope":"scene|story","text":"what they want or promised, with any day/time"}',
+      '  When it has a time, add it: "dueDate":"2025-06-19" (a date), "inDays":3 (in three days), "within":14 (a deadline: within two weeks), "repeat":"weekly" with "weekday":"Friday" (every Friday), or "condition":"promotions end" (no date yet, waits on something). Only what the story says.',
+      '- {"op":"schedule","thread":"lantern-trip","inDays":2}  when an open thread gets a time later, or its time changes ("moved to Saturday"). Same fields as above.',
       '  scope (always give it): "scene" = a want or plan that only lives inside the current scene (what to do next tonight, a turn, food, a shower); it ends by itself with the scene. "story" = something meant beyond this scene (a date, a promise for later, a goal, a secret to keep); it stays open until it is done, fails or is called off.',
       '- {"op":"step","thread":"lantern-trip","text":"progress made"}  only for an existing thread, named by its id. What simply happens in a scene is not a step (it goes in the reply\'s note, or a moment if it matters).',
       '- {"op":"status","thread":"lantern-trip","status":"active|waiting|done|failed|cancelled","how":"...","quote":"exact words from that reply"}  done/failed/cancelled ONLY when it really happened (type "event"), with a quote copied exactly from the reply.',
@@ -1793,7 +1847,7 @@
     L.push('', 'OPEN THREADS');
     L.splice(0, 0, 'STORY TIME NOW: ' + clockText(s), '');
     if (s.scene) L.push('(the current scene began in reply ' + s.scene.at + (s.scene.text ? ': ' + s.scene.text : '') + ')');
-    for (const t of threads.filter((x) => !CLOSED_STATUS.has(x.status))) L.push('- [' + t.id + '] ' + t.owners.join(', ') + ' · ' + t.kind + ', ' + t.level + ', ' + (t.scope === 'scene' ? 'this scene only, ' : '') + threadStatus(t, now) + ' · ' + t.text + (t.steps.length ? ' (latest: ' + t.steps[t.steps.length - 1].text + ')' : ''));
+    for (const t of threads.filter((x) => !CLOSED_STATUS.has(x.status))) L.push('- [' + t.id + '] ' + t.owners.join(', ') + ' · ' + t.kind + ', ' + t.level + ', ' + (t.scope === 'scene' ? 'this scene only, ' : '') + threadStatus(t, now) + (dueStatus(s, t) ? ', ' + dueStatus(s, t).when : '') + ' · ' + t.text + (t.steps.length ? ' (latest: ' + t.steps[t.steps.length - 1].text + ')' : ''));
     const closed = threads.filter((x) => CLOSED_STATUS.has(x.status)).sort((a, b) => b.closedAt - a.closedAt).slice(0, 40);
     if (closed.length) { L.push('', 'RECENTLY CLOSED THREADS (do not add again)'); for (const t of closed) L.push('- [' + t.id + '] ' + t.status + ': ' + t.text); }
     if (Object.keys(s.secrets).length) {
@@ -1810,7 +1864,7 @@
   // DeepSeek's strict tool format: the API itself only lets through answers that fit it (every
   // change has a reply number; kinds, fields and statuses are only the allowed words). One flat
   // change shape with every field (strict mode needs them all); unused fields are "" or [].
-  const STRICT_OPS = ['time', 'newScene', 'addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
+  const STRICT_OPS = ['time', 'newScene', 'schedule', 'addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
   const enumOf = (xs) => ({ type: 'string', enum: [''].concat(xs) });
   function strictTool() {
     const str = { type: 'string' };
@@ -1823,6 +1877,7 @@
         id: str, name: str, aliases: strs,
         kind: enumOf([...CHAR_KINDS, ...THREAD_KINDS, ...KNOW_KINDS, 'thread', 'char', ...TIME_KINDS]),
         date: str, days: { type: 'integer' }, hours: { type: 'integer' }, dayPart: enumOf(DAY_PARTS), time: str,
+        dueDate: str, inDays: { type: 'integer' }, within: { type: 'integer' }, repeat: enumOf([...REPEATS]), weekday: enumOf(WEEKDAYS), condition: str,
         char: str, people: strs, field: enumOf([...CHAR_FIELDS]), item: str, text: str,
         from: str, to: str, into: str, part: enumOf([...VIEW_PARTS, 'history', 'stands', ...GROUP_PARTS, 'impact', 'consequence', 'resolution', 'lingering']),
         group: str, thread: str, status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]), scope: enumOf([...THREAD_SCOPES]),
@@ -1856,7 +1911,7 @@
   // The flat strict change → the change the state's checks read (unused fields dropped).
   function fromStrict(x) {
     const c = {};
-    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length) && !((k === 'days' || k === 'hours') && v === 0)) c[k] = v;
+    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length) && !(['days', 'hours', 'inDays', 'within'].includes(k) && v === 0)) c[k] = v;
     const people = c.people || [];
     delete c.people;
     switch (c.op) {
@@ -2366,6 +2421,23 @@
     chat.rolesAt = at;
     return r.accepted.length;
   }
+  // A character's times with the MC, from the history and the clock: first met (the first change
+  // that has both of them), and their last proper scene.
+  function charTimes(chat, id) {
+    const s = chat.state;
+    const me = centralChar(chat);
+    if (!me || id === me || !s.chars[id]) return '';
+    let first = null;
+    for (const c of chat.stateLog || []) {
+      const ppl = [c.char, c.from, c.to, c.a, c.b, c.who].concat(c.owners || [], Array.isArray(c.who) ? c.who : []).filter((x) => typeof x === 'string');
+      if (ppl.includes(id) && ppl.includes(me)) { first = c.at; break; }
+    }
+    const last = lastScene(chat)[id];
+    const out = [];
+    if (first != null) out.push('first with ' + s.chars[me].name + ' ' + agoText(s, first));
+    if (last != null) out.push('last in a scene ' + agoText(s, last));
+    return out.join('; ');
+  }
   // The story's central character: the one the most changes are about (usually the user's).
   function centralChar(chat) {
     if (chat.state.mc && chat.state.chars[chat.state.mc.id]) return chat.state.mc.id;
@@ -2392,8 +2464,8 @@
       }
     }
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status));
-    const due = open.filter((t) => t.kind === 'appointment' || t.kind === 'promise');
-    if (due.length) { L.push('', 'PLANS, PROMISES AND APPOINTMENTS STILL OPEN:'); for (const t of due) L.push('- ' + t.owners.map((o) => (s.chars[o] || {}).name || o).join(', ') + ': ' + t.text + ' (' + threadStatus(t, now) + ', opened in reply ' + t.openedAt + ')'); }
+    const due = open.filter((t) => t.kind === 'appointment' || t.kind === 'promise' || t.due);
+    if (due.length) { L.push('', 'PLANS, PROMISES AND APPOINTMENTS STILL OPEN:'); for (const t of due) { const d = dueStatus(s, t); L.push('- ' + t.owners.map((o) => (s.chars[o] || {}).name || o).join(', ') + ': ' + t.text + ' (' + threadStatus(t, now) + ', opened in reply ' + t.openedAt + (d ? ', ' + d.when.toUpperCase() : '') + ')'); } }
     const quiet = open.filter((t) => threadStatus(t, now) === 'dormant' && !due.includes(t));
     if (quiet.length) { L.push('', 'QUIET THREADS (could come back):'); for (const t of quiet) L.push('- ' + t.text + ' (since reply ' + t.openedAt + ')'); }
     const recent = s.moments.slice(-6);
@@ -2494,7 +2566,11 @@
     const order = { active: 0, waiting: 1, dormant: 2 };
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])
       .sort((a, b) => order[a[1]] - order[b[1]] || ({ major: 0, minor: 1, routine: 2 }[a[0].level] - { major: 0, minor: 1, routine: 2 }[b[0].level]) || a[0].openedAt - b[0].openedAt);
-    if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + (clk ? ', since ' + agoText(s, t.openedAt) : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
+    if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + (clk ? ', since ' + agoText(s, t.openedAt) : '') + (dueStatus(s, t) ? ', ' + dueStatus(s, t).when : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
+    const sched = open.map(([t]) => [t, dueStatus(s, t)]).filter(([, d]) => d && (d.state !== 'later' || (d.days != null && d.days <= 14)));
+    const ORDER = { overdue: 0, today: 1, soon: 2, later: 3, waiting: 4 };
+    if (sched.length) out.push('## Coming up\n(Worked out from the story clock. Something overdue has NOT happened off-screen: bring it up, or let the characters notice it was missed.)\n' +
+      sched.sort((a, b) => ORDER[a[1].state] - ORDER[b[1].state] || (a[1].days || 0) - (b[1].days || 0)).map(([t, d]) => '- ' + d.when[0].toUpperCase() + d.when.slice(1) + ': ' + t.text + ' (' + t.owners.map(name).join(', ') + ')').join('\n'));
     const ideas = ((settings.director || 'lively') !== 'off' && chat.directorIdeas && chat.directorIdeas.ideas) || [];
     if (ideas.length) out.push('## What could happen next\n(Ideas, not events. When a scene allows, bring in one of them naturally — or something like it — so the story moves without waiting for the user. Never force one, never use several at once, never decide what the user\'s character does.)\n' + ideas.map((x) => '- ' + x.text + (x.why ? ' (' + x.why + ')' : '')).join('\n'));
     const secrets = Object.values(s.secrets);
@@ -2512,6 +2588,8 @@
         const L = ['### ' + c.name + (c.aliases.length ? ' (' + c.aliases.join(', ') + ')' : '')];
         const portrait = (chat.statePortraits || {})[c.id];
         if (portrait) L.push('Who they are now: ' + portrait.text);
+        const times = clk ? charTimes(chat, c.id) : '';
+        if (times) L.push('- Time: ' + times);
         for (const f of Object.keys(LABEL)) {
           const v = live(c.fields[f]).filter((i) => !TRAIT_FIELDS.has(f) || established(i));
           if (v.length) L.push('- ' + LABEL[f] + ': ' + v.map((i) => i.text).join('; '));
@@ -9066,7 +9144,7 @@
     const line = (t) => {
       const closed = CLOSED_STATUS.has(t.status);
       return el('div', { class: 'row' }, el('span', {}, t.owners.map(name).join(', ') + ' (' + t.kind + (t.level === 'major' ? ', major' : '') + (closed ? ', ' + t.status + ' in reply ' + t.closedAt : '') + '): ' + t.text +
-          (t.steps.length && !closed ? ' — so far: ' + t.steps[t.steps.length - 1].text : '') + (closed && t.how ? ' — ' + t.how : '') + lockMark(t) + ' '),
+          (t.steps.length && !closed ? ' — so far: ' + t.steps[t.steps.length - 1].text : '') + (closed && t.how ? ' — ' + t.how : '') + (!closed && dueStatus(chat.state, t) ? ' ⏰ ' + dueStatus(chat.state, t).when : '') + lockMark(t) + ' '),
         ...(closed ? [tiny('↺', 'Open again', () => userEdit(chat, { op: 'status', thread: t.id, status: 'active' }))] : [
           tiny('✓', 'Done', () => { const how = ask('How was it done? (optional)'); if (how !== null) userEdit(chat, { op: 'status', thread: t.id, status: 'done', how }); }),
           tiny('✗', 'Cancelled or failed', () => { const how = ask('Cancelled — why? (optional; start with "failed:" if it failed)'); if (how !== null) userEdit(chat, { op: 'status', thread: t.id, status: /^failed:/i.test(how) ? 'failed' : 'cancelled', how: how.replace(/^failed:\s*/i, '') }); })]),

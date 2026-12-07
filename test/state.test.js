@@ -402,6 +402,31 @@ test('a story with no date counts story days', () => {
   assert.strictEqual(core2.clockText(c.state), 'night (story day 3, approximate)');
 });
 
+test('the schedule: dates, in N days, deadlines, weekly repeats and conditions — due today, upcoming and overdue worked out from the clock; overdue never closes anything', () => {
+  const c = story(['a', 'b', 'c', 'd', 'e']);
+  c.apply(cast('Ana', 'Bo').concat([{ op: 'time', kind: 'set', date: '2025-06-12', part: 'morning', at: 1 },
+    { op: 'addThread', id: 'dinner', owners: ['ana'], kind: 'appointment', text: 'dinner at Jihyun\'s', dueDate: '2025-06-14', at: 1 },
+    { op: 'addThread', id: 'call', owners: ['bo'], kind: 'promise', text: 'call Ana', inDays: 1, at: 1 },
+    { op: 'addThread', id: 'essay', owners: ['ana'], text: 'finish the essay', within: 10, at: 1 },
+    { op: 'addThread', id: 'rehearsal', owners: ['ana', 'bo'], kind: 'appointment', text: 'group rehearsal', repeat: 'weekly', weekday: 'Monday', at: 1 },
+    { op: 'addThread', id: 'trip', owners: ['bo'], text: 'a trip together', condition: 'promotions end', at: 1 }]));
+  const core2 = new Function(core + '\nreturn { dueStatus };')();
+  const due = (id) => core2.dueStatus(c.state, c.state.threads[id]);
+  assert.strictEqual(due('dinner').when, 'in 2 days (Saturday 14 Jun)');
+  assert.strictEqual(due('call').when, 'tomorrow (Friday 13 Jun)');
+  assert.strictEqual(due('essay').when, 'within 10 days (by Sunday 22 Jun)');
+  assert.strictEqual(due('rehearsal').when, 'every Monday — next Monday 16 Jun');
+  assert.strictEqual(due('trip').when, 'once promotions end');
+  c.apply([{ op: 'time', kind: 'advance', days: 3, part: 'evening', at: 3 }]);
+  assert.strictEqual(due('dinner').state, 'overdue');
+  assert.strictEqual(due('dinner').when, '1 day overdue (outcome unknown)');
+  assert.strictEqual(c.state.threads.dinner.status, 'active', 'overdue never closes it');
+  assert.strictEqual(due('rehearsal').when, 'every Monday — tomorrow');
+  // A later reply moves it (rescheduled) or gives the waiting one a date.
+  c.apply([{ op: 'schedule', thread: 'trip', dueDate: '2025-07-01', at: 4 }]);
+  assert(/in 16 days/.test(due('trip').when), due('trip').when);
+});
+
 test('naming a new trait (its ID and text) adds it', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));
@@ -878,6 +903,22 @@ test2('the user\'s Must remember and rules come first: they open the pinned mess
   assert(/\n## Must remember\n\(These are the user's own instructions\. They come FIRST/.test(t), t.slice(0, 500));
   assert(/## Remember: the user's instructions come first\nThe band has eleven members\.\nText the user writes in round brackets[^\n]*$/.test(t), t.slice(-400));
   assert(t.indexOf('History, chapter by chapter') < t.lastIndexOf('The band has eleven members'));
+});
+
+test2('pinned: Coming up (overdue first, worked out from the clock) and each character\'s times with the MC', async () => {
+  const chat = newStory();
+  stub.answers.push(JSON.stringify({ notes: [], changes: [
+    { op: 'addChar', id: 'ren', name: 'Ren', at: 1 }, { op: 'addChar', id: 'mira', name: 'Mira', at: 1 },
+    { op: 'time', kind: 'set', date: '2025-06-12', part: 'evening', at: 1 },
+    { op: 'view', from: 'mira', to: 'ren', part: 'feelings', text: 'likes him', at: 1 },
+    { op: 'addThread', id: 'call', owners: ['ren'], kind: 'promise', text: 'call Mira', inDays: 1, at: 1 }] }));
+  await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
+  chat.state.mc = { id: 'ren', by: 'user' };
+  stub.answers.push(JSON.stringify({ notes: [], changes: [{ op: 'time', kind: 'advance', days: 3, part: 'morning', at: 2 }, { op: 'set', char: 'ren', field: 'doing', text: 'at work', at: 2 }] }));
+  await P.readIntoState(chat, [{ id: 'a2', at: 2, text: 'y' }]);
+  const t = P.statePinned(chat);
+  assert(/## Coming up\n\(Worked out from the story clock[^\n]*\n- 2 days overdue \(outcome unknown\): call Mira \(Ren\)/.test(t), t);
+  assert(/### Mira\n- Time: first with Ren 3 days ago; last in a scene 3 days ago/.test(t), t);
 });
 
 // ---- Phase 4: the panel views, drawn into a small fake page (no browser) ----

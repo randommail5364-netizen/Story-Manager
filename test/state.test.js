@@ -363,6 +363,45 @@ test('scenes: a thread that only lives in its scene ends by itself when a new sc
   assert.strictEqual(c.state.threads.food.status, 'active', 'going back before the scene change opens it again');
 });
 
+test('the story clock: days and dates move by what the story says, weekdays and "how long ago" are computed, flashbacks do not move it, time never goes backwards', () => {
+  const c = story(['a', 'b', 'c', 'd', 'e', 'f']);
+  c.apply([{ op: 'time', kind: 'set', date: '2025-06-12', part: 'evening', at: 1 }]);
+  assert.strictEqual(c.state.clock.day, 1);
+  c.apply([{ op: 'time', kind: 'advance', days: 1, part: 'morning', at: 2 }]);
+  assert.strictEqual(c.state.clock.date, '2025-06-13');
+  assert.strictEqual(c.state.clock.day, 2);
+  c.apply([{ op: 'time', kind: 'flashback', at: 3 }]);
+  assert.strictEqual(c.state.clock.day, 2, 'a memory does not move the clock');
+  let r = c.apply([{ op: 'time', kind: 'set', part: 'dawn', at: 3 }]);
+  assert(/backwards/.test(r.rejected[0][1]), 'morning → dawn on the same day is refused');
+  r = c.apply([{ op: 'time', kind: 'set', date: '2025-06-01', at: 3 }]);
+  assert(/backwards/.test(r.rejected[0][1]));
+  c.apply([{ op: 'time', kind: 'advance', days: 21, part: 'evening', at: 5 }]);
+  assert.strictEqual(c.state.clock.date, '2025-07-04');
+  assert.strictEqual(c.state.clock.day, 23);
+  const core2 = new Function(core + '\nreturn { clockText, agoText, storyDayOf };')();
+  assert.strictEqual(core2.clockText(c.state), 'Friday 4 July 2025, evening (story day 23)');
+  assert.strictEqual(core2.agoText(c.state, 1), '3 weeks ago');
+  assert.strictEqual(core2.agoText(c.state, 2), '3 weeks ago');
+  assert.strictEqual(core2.agoText(c.state, 5), 'today');
+  assert.strictEqual(core2.storyDayOf(c.state, 4), 2);
+  // Exact times move by hours, past midnight into the next day.
+  c.apply([{ op: 'time', kind: 'set', time: '22:30', at: 6 }]);
+  c.apply([{ op: 'time', kind: 'advance', hours: 3, at: 6, how: 'later' }]);
+  assert.strictEqual(c.state.clock.time, '01:30');
+  assert.strictEqual(c.state.clock.date, '2025-07-05');
+  // A rewind takes the clock back with everything else.
+  lib.rewindState(c, 5);
+  assert.strictEqual(c.state.clock.date, '2025-06-13');
+});
+
+test('a story with no date counts story days', () => {
+  const c = story(['a', 'b']);
+  c.apply([{ op: 'time', kind: 'advance', days: 2, part: 'night', at: 2, certainty: 'inferred' }]);
+  const core2 = new Function(core + '\nreturn { clockText };')();
+  assert.strictEqual(core2.clockText(c.state), 'night (story day 3, approximate)');
+});
+
 test('naming a new trait (its ID and text) adds it', () => {
   const c = story(['a']);
   c.apply(cast('Ren'));

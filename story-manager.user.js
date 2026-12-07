@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.16.0
+// @version      4.17.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1055,7 +1055,37 @@
   const DORMANT_AFTER = 50;
 
   function emptyState() {
-    return { v: 1, chars: {}, groups: {}, threads: {}, secrets: {}, bonds: {}, world: {}, moments: [], rules: [], seen: {} };
+    return { v: 1, chars: {}, groups: {}, threads: {}, secrets: {}, bonds: {}, world: {}, moments: [], rules: [], seen: {},
+      // The story clock: story day (1 = the day the story starts), the date once the story gives one,
+      // the part of the day (or an exact time), and how sure it is. "days" maps replies to story days.
+      clock: { day: 1, date: null, part: null, time: null, certainty: 'unknown', at: 0 }, days: [{ at: 0, day: 1 }] };
+  }
+  // ---- The story clock (code does the arithmetic; the keeper only says what the story did) ----
+  const DAY_PARTS = ['dawn', 'morning', 'midday', 'afternoon', 'evening', 'night', 'late night'];
+  const TIME_KINDS = new Set(['set', 'advance', 'flashback']);
+  const partRank = (p) => DAY_PARTS.indexOf(p);
+  const isDate = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(Date.parse(d + 'T00:00:00Z'));
+  const addDays = (d, n) => { const t = new Date(d + 'T00:00:00Z'); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); };
+  const daysBetween = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000);
+  const weekday = (d) => ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date(d + 'T00:00:00Z').getUTCDay()];
+  const partOfClock = (hhmm) => { const h = Number(String(hhmm).split(':')[0]); return h < 5 ? 'late night' : h < 8 ? 'dawn' : h < 11 ? 'morning' : h < 14 ? 'midday' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night'; };
+  // The story day a reply happened on (from the clock's history).
+  function storyDayOf(s, at) {
+    let day = 1;
+    for (const x of (s.days || [])) if (x.at <= at) day = x.day; else break;
+    return day;
+  }
+  // "today", "yesterday", "3 days ago" — always computed, never written by the keeper.
+  function agoText(s, at) {
+    const n = ((s.clock || {}).day || 1) - storyDayOf(s, at);
+    return n <= 0 ? 'today' : n === 1 ? 'yesterday' : n < 14 ? n + ' days ago' : n < 60 ? Math.round(n / 7) + ' weeks ago' : Math.round(n / 30) + ' months ago';
+  }
+  // The clock in words: "Saturday 14 June 2025, late morning (story day 47)".
+  function clockText(s) {
+    const c = s.clock || {};
+    const when = c.date ? weekday(c.date) + ' ' + Number(c.date.slice(8)) + ' ' + ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][Number(c.date.slice(5, 7)) - 1] + ' ' + c.date.slice(0, 4) : '';
+    const tod = c.time ? c.time : c.part || '';
+    return [when, tod].filter(Boolean).join(', ') + (when || tod ? ' ' : '') + '(story day ' + (c.day || 1) + (c.certainty === 'exact' ? '' : c.certainty === 'approx' ? ', approximate' : '') + ')';
   }
   const normText = (t) => String(t == null ? '' : t).toLowerCase().replace(/[’‘`]/g, "'").replace(/[“”]/g, '"').replace(/[^\p{L}\p{N}'" ]+/gu, ' ').replace(/\s+/g, ' ').trim();
   const slug = (t) => normText(t).replace(/['"]/g, '').split(' ').filter(Boolean).slice(0, 5).join('-').slice(0, 40) || 'item';
@@ -1227,6 +1257,23 @@
         return String(c.text || '').trim() ? '' : 'no text';
       case 'newScene':
         return c.at >= ((s.scene || {}).at || 0) ? '' : 'before the current scene began';
+      case 'time': {
+        const k = c.kind || 'advance';
+        if (!TIME_KINDS.has(k)) return 'unknown time change "' + k + '"';
+        if (k === 'flashback') return '';
+        if (c.date && !isDate(c.date)) return 'not a date (YYYY-MM-DD)';
+        if (c.part && partRank(c.part) < 0) return 'unknown part of the day "' + c.part + '"';
+        if (c.time && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(c.time)) return 'not a time (HH:MM)';
+        if ((Number(c.days) || 0) < 0 || (Number(c.hours) || 0) < 0) return 'time going backwards';
+        if (by === 'user') return '';
+        // Time never goes backwards unless it is a flashback (or the user says so).
+        const cl = s.clock || {};
+        if (k === 'set' && c.date && cl.date && c.date < cl.date) return 'time going backwards (an earlier date than the story is at)';
+        const part = c.part || (c.time ? partOfClock(c.time) : null);
+        const sameDay = k === 'set' ? !c.date || c.date === cl.date : !(Number(c.days) || 0) && (Number(c.hours) || 0) < 12;
+        if (sameDay && part && cl.part && partRank(part) < partRank(cl.part)) return 'time going backwards (an earlier time of day on the same day; the next day is an "advance" of days 1)';
+        return '';
+      }
       case 'secretText':
         if (by !== 'user') return 'only you reword a secret';
         return s.secrets[c.secret] && String(c.text || '').trim() ? '' : 'no such secret or no text';
@@ -1389,6 +1436,27 @@
       }
       case 'mc': s.mc = { id: c.char, by }; return c.char;
       case 'secretText': s.secrets[c.secret].text = String(c.text); s.secrets[c.secret].by = 'user'; return c.secret;
+      case 'time': {
+        const k = c.kind || 'advance';
+        if (k === 'flashback') return null; // (a memory: the clock does not move)
+        const cl = s.clock || (s.clock = { day: 1, date: null, part: null, time: null, certainty: 'unknown', at: 0 });
+        let days = 0;
+        if (k === 'advance') {
+          days = Math.floor(Number(c.days) || 0) + Math.floor((Number(c.hours) || 0) / 24);
+          // An exact time moves by the hours; passing midnight is a new day.
+          if (cl.time && Number(c.hours) && !c.time) { const [h, m] = cl.time.split(':').map(Number); const total = h * 60 + m + (Number(c.hours) % 24) * 60; days += Math.floor(total / 1440); const r = total % 1440; cl.time = String(Math.floor(r / 60)).padStart(2, '0') + ':' + String(r % 60).padStart(2, '0'); cl.part = partOfClock(cl.time); }
+          else if (days) cl.time = null;
+        } else if (c.date && cl.date) days = daysBetween(cl.date, c.date);
+        if (c.date && !cl.date) cl.date = c.date;
+        else if (cl.date && days) cl.date = addDays(cl.date, days);
+        if (c.date) cl.date = c.date;
+        cl.day = (cl.day || 1) + Math.max(0, days);
+        if (c.time) { cl.time = c.time; cl.part = partOfClock(c.time); } else if (c.part) { cl.part = c.part; if (k === 'advance' || days) cl.time = null; }
+        cl.certainty = c.certainty === 'uncertain' ? 'approx' : c.certainty === 'inferred' ? (cl.certainty === 'exact' && !days ? 'exact' : 'approx') : 'exact';
+        cl.at = c.at;
+        if (days > 0) { s.days = (s.days || [{ at: 0, day: 1 }]).filter((x) => x.at < c.at).concat({ at: c.at, day: cl.day }); }
+        return cl.day;
+      }
       // A new scene (the time or place clearly changed): the threads that belonged to the scenes
       // before it are over — closed as "ended with the scene", kept in the history.
       case 'newScene': {
@@ -1443,6 +1511,14 @@
     if (c.op === 'addThread' && c.kind) c.kind = syn('threadKind', c.kind);
     if (c.op === 'addThread' && c.scope) c.scope = ({ moment: 'scene', now: 'scene', tonight: 'scene', current: 'scene', long: 'story', ongoing: 'story', future: 'story', later: 'story' })[String(c.scope).toLowerCase().trim()] || String(c.scope).toLowerCase().trim();
     if (/^(scene|scenechange|scene_change|new_scene|newscene)$/i.test(c.op)) c.op = 'newScene';
+    if (/^(timechange|time_change|clock|timeskip|time_skip)$/i.test(c.op)) c.op = 'time';
+    if (c.op === 'time') {
+      if (c.kind) c.kind = ({ jump: 'advance', skip: 'advance', pass: 'advance', later: 'advance', establish: 'set', stated: 'set', memory: 'flashback', past: 'flashback', recall: 'flashback' })[String(c.kind).toLowerCase()] || String(c.kind).toLowerCase();
+      const p = String(c.part || c.dayPart || '').toLowerCase().trim();
+      if (p) c.part = ({ noon: 'midday', lunchtime: 'midday', 'early morning': 'dawn', sunrise: 'dawn', 'late morning': 'morning', 'early afternoon': 'afternoon', 'late afternoon': 'afternoon', dusk: 'evening', sunset: 'evening', 'early evening': 'evening', 'late evening': 'night', midnight: 'late night', 'after midnight': 'late night' })[p] || p;
+      delete c.dayPart;
+      for (const k of ['days', 'hours']) if (c[k] != null) c[k] = Number(c[k]);
+    }
     if (c.status) c.status = syn('status', c.status);
     if (c.field) c.field = syn('field', c.field);
     if (c.part && (c.op === 'view' || c.op === 'bond')) c.part = syn('part', c.part);
@@ -1629,8 +1705,8 @@
   const stateMode = (chat) => !!chat && chat.format === 'state';
   // The last release that changed how a story is read enough to make a rebuild worth it (raised only
   // for big changes, never small ones), and why — shown to stories built with an older version.
-  const REBUILD_FROM = '4.14.0';
-  const REBUILD_WHY = 'it records far more from each reply, finds the main character from your own messages, ends passing in-scene wants with their scene instead of leaving them open, and checks who knows each secret';
+  const REBUILD_FROM = '4.17.0';
+  const REBUILD_WHY = 'it records far more from each reply, finds the main character from your own messages, ends passing in-scene wants with their scene instead of leaving them open, and checks who knows each secret, and keeps a story clock (days, dates, how long ago things happened)';
   const cmpVersion = (a, b) => { const x = String(a || '0').split('.').map(Number), y = String(b || '0').split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
   // A story whose memory an older reading built (the oldest version that read any reply still in it),
   // and the user has not put it off for this release.
@@ -1669,6 +1745,9 @@
       '- {"op":"view","from":"mira","to":"ren","part":"feelings|trust|thinks|intends","text":"..."}  how ONE character sees another (each side separately; they can differ).',
       '- {"op":"bond","a":"mira","b":"ren","part":"history|stands","text":"..."}  history: a key moment between them; stands: where things stand between them now.',
       '- {"op":"addGroup","id":"band","name":"The Band","members":["mira","ren"]}, {"op":"group","group":"band","part":"dynamic|roles|agreements|tensions|plans","text":"..."}, {"op":"join"|"leave","group":"band","char":"ren"}',
+      '- {"op":"time","kind":"advance","days":1,"part":"morning","text":"the next morning"}  EVERY time the story moves time on: "later that afternoon" (advance, part afternoon), "the next morning" (advance, days 1, part morning), "three weeks later" (advance, days 21), "an hour later" (advance, hours 1). part is one of dawn, morning, midday, afternoon, evening, night, late night.',
+      '- {"op":"time","kind":"set","date":"2025-06-14","part":"evening","time":"19:30"}  when the story states the date, the day or the time outright. Give only what it says (no invented exact times); certainty "explicit" when stated, "inferred" when implied.',
+      '- {"op":"time","kind":"flashback"}  a memory or flashback: the clock does not move. Never give an advance for something remembered or told about the past.',
       '- {"op":"newScene","text":"next morning, at his apartment"}  when a new scene begins: the time or the place clearly changes (the next day, someone leaves for somewhere else). Give it the reply it starts in.',
       '- {"op":"addThread","id":"lantern-trip","owners":["mira"],"kind":"goal|promise|appointment|mystery","level":"major|minor|routine","scope":"scene|story","text":"what they want or promised, with any day/time"}',
       '  scope (always give it): "scene" = a want or plan that only lives inside the current scene (what to do next tonight, a turn, food, a shower); it ends by itself with the scene. "story" = something meant beyond this scene (a date, a promise for later, a goal, a secret to keep); it stays open until it is done, fails or is called off.',
@@ -1712,6 +1791,7 @@
     if (Object.keys(s.groups).length) { L.push('', 'GROUPS'); for (const g of Object.values(s.groups)) L.push('- [' + g.id + '] ' + g.name + ': ' + g.members.join(', ') + Object.entries(g.parts).map(([p, xs]) => '; ' + p + ': ' + xs.slice(-2).map((x) => x.text).join(' / ')).join('')); }
     const threads = Object.values(s.threads);
     L.push('', 'OPEN THREADS');
+    L.splice(0, 0, 'STORY TIME NOW: ' + clockText(s), '');
     if (s.scene) L.push('(the current scene began in reply ' + s.scene.at + (s.scene.text ? ': ' + s.scene.text : '') + ')');
     for (const t of threads.filter((x) => !CLOSED_STATUS.has(x.status))) L.push('- [' + t.id + '] ' + t.owners.join(', ') + ' · ' + t.kind + ', ' + t.level + ', ' + (t.scope === 'scene' ? 'this scene only, ' : '') + threadStatus(t, now) + ' · ' + t.text + (t.steps.length ? ' (latest: ' + t.steps[t.steps.length - 1].text + ')' : ''));
     const closed = threads.filter((x) => CLOSED_STATUS.has(x.status)).sort((a, b) => b.closedAt - a.closedAt).slice(0, 40);
@@ -1730,7 +1810,7 @@
   // DeepSeek's strict tool format: the API itself only lets through answers that fit it (every
   // change has a reply number; kinds, fields and statuses are only the allowed words). One flat
   // change shape with every field (strict mode needs them all); unused fields are "" or [].
-  const STRICT_OPS = ['newScene', 'addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
+  const STRICT_OPS = ['time', 'newScene', 'addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
   const enumOf = (xs) => ({ type: 'string', enum: [''].concat(xs) });
   function strictTool() {
     const str = { type: 'string' };
@@ -1741,7 +1821,8 @@
         op: { type: 'string', enum: STRICT_OPS }, at: { type: 'integer' },
         type: { type: 'string', enum: [...INFO_TYPES] }, certainty: { type: 'string', enum: [...CERTAINTY] },
         id: str, name: str, aliases: strs,
-        kind: enumOf([...CHAR_KINDS, ...THREAD_KINDS, ...KNOW_KINDS, 'thread', 'char']),
+        kind: enumOf([...CHAR_KINDS, ...THREAD_KINDS, ...KNOW_KINDS, 'thread', 'char', ...TIME_KINDS]),
+        date: str, days: { type: 'integer' }, hours: { type: 'integer' }, dayPart: enumOf(DAY_PARTS), time: str,
         char: str, people: strs, field: enumOf([...CHAR_FIELDS]), item: str, text: str,
         from: str, to: str, into: str, part: enumOf([...VIEW_PARTS, 'history', 'stands', ...GROUP_PARTS, 'impact', 'consequence', 'resolution', 'lingering']),
         group: str, thread: str, status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]), scope: enumOf([...THREAD_SCOPES]),
@@ -1775,7 +1856,7 @@
   // The flat strict change → the change the state's checks read (unused fields dropped).
   function fromStrict(x) {
     const c = {};
-    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length)) c[k] = v;
+    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length) && !((k === 'days' || k === 'hours') && v === 0)) c[k] = v;
     const people = c.people || [];
     delete c.people;
     switch (c.op) {
@@ -1787,6 +1868,7 @@
       case 'knows': c.who = c.char; delete c.char; break;
       case 'addSecret': c.owner = c.char; delete c.char; if (people.length) c.knowers = people; break;
       case 'world': case 'worldDrop': if (!c.key && c.name) c.key = c.name; break;
+      case 'time': if (c.dayPart) c.part = c.dayPart; delete c.dayPart; break;
       default: break;
     }
     return c;
@@ -2403,13 +2485,16 @@
     const here = Object.values(s.chars).filter((c) => c.kind === 'person' && nowOf(c).length)
       .map((c) => [c, Math.max(...nowOf(c).map(([, i]) => i.from[0] || 0))]).sort((a, b) => b[1] - a[1]);
     const nowLines = [];
-    if (time) nowLines.push('- Time: ' + time.text);
-    for (const [c, at] of here) nowLines.push('- ' + c.name + ' (as of reply ' + at + '): ' + nowOf(c).map(([f, i]) => (f === 'feeling' ? 'feeling ' : '') + i.text).join('; '));
+    // The clock (computed), and the keeper's own words for the time when it gave some.
+    const clk = s.clock && (s.clock.date || s.clock.part || s.clock.time || (s.clock.day || 1) > 1);
+    if (clk) nowLines.push('- Time: ' + clockText(s) + (time ? ' — ' + time.text : ''));
+    else if (time) nowLines.push('- Time: ' + time.text);
+    for (const [c, at] of here) nowLines.push('- ' + c.name + ' (as of reply ' + at + (clk ? ', ' + agoText(s, at) : '') + '): ' + nowOf(c).map(([f, i]) => (f === 'feeling' ? 'feeling ' : '') + i.text).join('; '));
     if (nowLines.length) out.push('## Now\n' + nowLines.join('\n'));
     const order = { active: 0, waiting: 1, dormant: 2 };
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])
       .sort((a, b) => order[a[1]] - order[b[1]] || ({ major: 0, minor: 1, routine: 2 }[a[0].level] - { major: 0, minor: 1, routine: 2 }[b[0].level]) || a[0].openedAt - b[0].openedAt);
-    if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
+    if (open.length) out.push('## Open threads\n' + open.map(([t, st]) => '- ' + t.owners.map(name).join(', ') + ' (' + t.kind + (st !== 'active' ? ', ' + st : '') + (t.level === 'major' ? ', major' : '') + (clk ? ', since ' + agoText(s, t.openedAt) : '') + '): ' + t.text + (t.steps.length ? ' — so far: ' + t.steps[t.steps.length - 1].text : '')).join('\n'));
     const ideas = ((settings.director || 'lively') !== 'off' && chat.directorIdeas && chat.directorIdeas.ideas) || [];
     if (ideas.length) out.push('## What could happen next\n(Ideas, not events. When a scene allows, bring in one of them naturally — or something like it — so the story moves without waiting for the user. Never force one, never use several at once, never decide what the user\'s character does.)\n' + ideas.map((x) => '- ' + x.text + (x.why ? ' (' + x.why + ')' : '')).join('\n'));
     const secrets = Object.values(s.secrets);
@@ -2445,7 +2530,7 @@
     const world = Object.values(s.world).filter((w) => w !== time);
     if (world.length || things.length) out.push('## World\n' + world.map((w) => '- ' + w.key + ': ' + w.text).concat(things.map((c) => '- ' + c.name + ' (' + c.kind + ')' + ['basics', 'appearance', 'backstory'].map((f) => live(c.fields[f])[0]).filter(Boolean).map((i) => ': ' + i.text).join(''))).join('\n'));
     const moments = s.moments.filter((m) => m.level === 'major' || m.at > now - 30);
-    if (moments.length) out.push('## Story moments\n' + moments.map((m) => '- (reply ' + m.at + ') ' + m.who.map(name).join(', ') + ': ' + m.text +
+    if (moments.length) out.push('## Story moments\n' + moments.map((m) => '- (reply ' + m.at + (clk ? ', ' + agoText(s, m.at) : '') + ') ' + m.who.map(name).join(', ') + ': ' + m.text +
       [['impact', 'it left'], ['consequence', 'since then'], ['resolution', 'resolved'], ['lingering', 'still']].filter(([k]) => m[k]).map(([k, w]) => '; ' + w + ': ' + m[k]).join('')).join('\n'));
     if (chat.chapters.length) out.push('## History, chapter by chapter\n' + chaptersText(chat, Infinity));
     out.push('## Remember: the user\'s instructions come first\n' + [must, rules, BRACKETS].filter(Boolean).join('\n'));

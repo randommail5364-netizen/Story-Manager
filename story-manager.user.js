@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.15.0
+// @version      4.16.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1686,6 +1686,7 @@
       '- One odd reaction is a moment, not a personality trait. For a trait, certainty "explicit" means the story states it outright; "inferred" means you concluded it from how they acted (it then counts once another reply shows it too).',
       '- Use the existing IDs; never add something the state already has (update it instead).',
       '- The user\'s own character is a character like the others.',
+      '- Text in round brackets ( ) in the user\'s messages is the user\'s out-of-character information or correction, not something a character said or did: take it as true (type "event", certainty "explicit"), correct the state to match it (replace what it contradicts), and never record it as dialogue or as a scene event.',
       '- No text outside the JSON.',
     ].join('\n');
   }
@@ -2390,6 +2391,9 @@
     const must = (chat.pinned || '').trim();
     const rules = s.rules.map((r) => '- ' + r.text).join('\n');
     const PRIORITY = '(These are the user\'s own instructions. They come FIRST: if anything else — the notes below, the story so far, the story\'s setup or your own knowledge — says otherwise, follow these.)';
+    // The user's (bracketed) notes in their messages: information and corrections, not story.
+    const BRACKETS = 'Text the user writes in round brackets ( ) in their messages is out-of-character information or a correction for you: take it as true and follow it, but never mention it, quote it or reply to it in the story.';
+    out.push('## How to read the user\'s messages\n' + BRACKETS);
     if (must) out.push('## Must remember\n' + PRIORITY + '\n' + must);
     if (rules) out.push('## Rules\n' + (must ? '' : PRIORITY + '\n') + rules);
     const time = s.world.time;
@@ -2444,7 +2448,7 @@
     if (moments.length) out.push('## Story moments\n' + moments.map((m) => '- (reply ' + m.at + ') ' + m.who.map(name).join(', ') + ': ' + m.text +
       [['impact', 'it left'], ['consequence', 'since then'], ['resolution', 'resolved'], ['lingering', 'still']].filter(([k]) => m[k]).map(([k, w]) => '; ' + w + ': ' + m[k]).join('')).join('\n'));
     if (chat.chapters.length) out.push('## History, chapter by chapter\n' + chaptersText(chat, Infinity));
-    if (must || rules) out.push('## Remember: the user\'s instructions come first\n' + [must, rules].filter(Boolean).join('\n'));
+    out.push('## Remember: the user\'s instructions come first\n' + [must, rules, BRACKETS].filter(Boolean).join('\n'));
     return out.join('\n\n');
   }
   // How big things are (for watching growth; nothing is cut by them). Tokens ≈ characters / 3.5.

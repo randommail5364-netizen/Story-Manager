@@ -835,8 +835,9 @@ test2('the user\'s Must remember and rules come first: they open the pinned mess
   await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'x' }]);
   chat.chapters = [{ title: 'One', text: 'Something happened.' }];
   const t = P.statePinned(chat);
-  assert(/^## Must remember\n\(These are the user's own instructions\. They come FIRST/.test(t), t.slice(0, 200));
-  assert(/## Remember: the user's instructions come first\nThe band has eleven members\.$/.test(t), t.slice(-200));
+  assert(/^## How to read the user's messages\nText the user writes in round brackets[\s\S]*never mention it/.test(t), t.slice(0, 300));
+  assert(/\n## Must remember\n\(These are the user's own instructions\. They come FIRST/.test(t), t.slice(0, 500));
+  assert(/## Remember: the user's instructions come first\nThe band has eleven members\.\nText the user writes in round brackets[^\n]*$/.test(t), t.slice(-400));
   assert(t.indexOf('History, chapter by chapter') < t.lastIndexOf('The band has eleven members'));
 });
 

@@ -83,7 +83,7 @@ Meanwhile. Import a story (.txt/.md) from a chat or from a bot's own page; Conti
 The old Classic/Facts code stays in the file but is hidden and does not run for State stories.
 
 ## 7. Not done / later
-- **Next update:** show near the top of the panel when the story was last synced to GitHub ("Synced: just now / 3 min ago"), with a warning when the last sync failed or changes are waiting to upload.
+- **Next update:** a simple yes/no near the top of the panel — "On GitHub: ✓ Yes" when the story as it is now (fully built) is saved there, "✗ No" when it is not (still updating, changes waiting to upload, the last sync failed, or sync is off), with the reason in a few words.
 - A warning (with the request count) before re-reading many replies after an edit far back.
 - Editing secrets, groups, world facts and moments by hand (they can be undone, not typed into).
 - Requests-per-update in diagnostics.

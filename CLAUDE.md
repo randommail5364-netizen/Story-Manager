@@ -6,6 +6,7 @@
 - **No band-aid fixes.** Find and fix the root cause, so the fix holds for any and all stories, not just the export being looked at. A workaround (tolerating bad input, guessing a missing value) is only a safety net behind a real fix, never instead of one, and say plainly which is which.
 - Do not run the browser test suite (`test/e2e.test.js`); release after the unit, genre and real-story tests.
 - Keep exported test stories (`test/data/`) out of git.
+- **Keep Diagnostics complete.** Every new feature or setting adds what is needed to check it to Diagnostics (counts, status, which device, which version, timing, what was refused and why) — as much information as helps find problems, never story text.
 - **Spot-check every export with the story.** Whenever the user sends an "Export with the story" file, besides what they asked:
   - run the whole-file checks (refusals and their causes, things in the story never recorded, threads that should have closed, duplicates, gaps);
   - read **every 20th reply** (20, 40, 60, …) and **the last 20 replies** closely against what the manager recorded from them;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.19.0
+// @version      4.20.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2040,6 +2040,7 @@
       // Cut off by the answer-length limit: its changes are incomplete. With several replies the
       // request is split (readIntoState); a single reply is asked once more.
       if (callOpts.finish === 'length') {
+        chat.cutOffs = (chat.cutOffs || 0) + 1; // (for Diagnostics: answers that ran out of room)
         if (items.length > 1) throw Object.assign(new Error('the answer was cut off (too many changes for one answer)'), { cutOff: true });
         err = 'your answer was cut off by the length limit; give only the most important changes';
         continue;
@@ -2255,6 +2256,7 @@
     activeChatId = id;
     setStatus();
     const chunks = stateChunks(todo);
+    const runStart = Date.now();
     progress[id] = { done: 0, total: stateEstimate(chat, todo, force).low, step: 'Starting…' };
     renderPanel();
     const job = async (kind, label, fn) => {
@@ -2308,6 +2310,7 @@
       }
       await shortenChapters(chat, job);
       chat.lastError = ''; // (this run finished: an older error no longer applies)
+      chat.lastRun = { at: Date.now(), ms: Date.now() - runStart, replies: todo.length, requests: progress[id] ? progress[id].done : 0, rebuild: !!force };
       await saveChat(chat);
       await refreshMemoryMessage(chat);
       return 'done';
@@ -2693,6 +2696,45 @@
       Math.round(view / 3.5 / KEEPER_CONTEXT_TOKENS * 100) + '% of its context before any replies) · growth about ' + Math.round(pinned / n * 100).toLocaleString() + ' characters per 100 replies · ' +
       (chat.stateLog || []).length + ' changes, ' + Object.keys(chat.statePortraits || {}).length + ' portraits, last review after reply ' + (chat.reviewAt || 0) +
       ' · keeper answer form: ' + (!useStrict() ? (strictLevel === 0 ? 'plain JSON (the strict forms were refused)' : 'plain JSON') : strictLevel === 2 ? 'small per-kind forms' : 'single form (the per-kind forms were refused)');
+  }
+  // Everything about a State story that helps find problems (Diagnostics; no story text).
+  function stateDiagnostics(chat) {
+    const s = chat.state || {};
+    const L = [];
+    const name = (id) => (s.chars && s.chars[id] ? s.chars[id].name : id);
+    // Refusals: recent count and the top reasons.
+    const ref = (chat.stateRefused || []).slice(-200);
+    const why = {};
+    for (const x of ref) why[x.why] = (why[x.why] || 0) + 1;
+    L.push('Refused (newest ' + ref.length + '): ' + (Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([w, n]) => n + '× ' + w).join(' · ') || 'none') +
+      ' · answers cut off and split so far: ' + (chat.cutOffs || 0));
+    // The clock, the scene, the schedule.
+    const open = Object.values(s.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status));
+    const ds = open.map((t) => dueStatus(s, t)).filter(Boolean);
+    L.push('Clock: ' + clockText(s) + ' · set in reply ' + ((s.clock || {}).at || 0) + ' · current scene since reply ' + ((s.scene || {}).at || '—') +
+      ' · threads: ' + open.length + ' open (' + open.filter((t) => t.scope === 'scene').length + ' of this scene), ' + Object.values(s.threads || {}).filter((t) => t.status === 'ended').length + ' ended with their scene · schedule: ' +
+      ds.filter((d) => d.state === 'overdue').length + ' overdue, ' + ds.filter((d) => d.state === 'today').length + ' due today, ' + ds.filter((d) => d.state === 'soon' || d.state === 'later').length + ' upcoming, ' + ds.filter((d) => d.state === 'waiting').length + ' waiting on something');
+    // Roles.
+    const rom = Object.values(s.chars || {}).filter((c) => c.romance !== undefined);
+    L.push('Roles: MC ' + (s.mc ? name(s.mc.id) + ' (' + (s.mc.by === 'user' ? 'set by you' : 'suggested') + ')' : 'none yet') + ' · romantic interests: ' +
+      (rom.map((c) => c.name + (c.romance ? '' : ' (marked NOT)') + (c.romanceBy === 'user' ? ' (you)' : ' (suggested)')).join(', ') || 'none') + ' · last suggestion after reply ' + (chat.rolesAt == null ? '—' : chat.rolesAt) +
+      ' · cast from the first message: ' + (((chat.setupCast || {}).cast || []).length) + ' (' + (((chat.setupCast || {}).cast || []).filter((c) => c.main).map((c) => c.name).join(', ') || 'no main') + ')');
+    // Devices and sync.
+    L.push('Devices: this one ' + (deviceId || '?') + ' · writing device for this story: ' + (chat.writer ? chat.writer.device + (chat.writer.device === deviceId ? ' (this one)' : '') + ', claimed ' + ago(chat.writer.at) : 'none yet') +
+      ' · this device ' + (isWriter(chat) ? 'updates it' : 'only shows the synced copy') + ' · stories deleted: ' + deletedChats.length);
+    // Rebuild status: the oldest reading in the story, and the badge.
+    const vs = chat.log.map((e) => e.v || '');
+    const oldest = vs.length ? vs.reduce((a, b) => (cmpVersion(a || '0', b || '0') <= 0 ? a : b)) : '';
+    L.push('Rebuild: ' + (rebuildDue(chat) ? 'RECOMMENDED (↻ badge showing)' : chat.rebuildPutOff === REBUILD_FROM ? 'put off with "Not now"' : 'not needed') + ' · oldest reading in the story: ' + (oldest ? 'v' + oldest : vs.length ? 'unrecorded (older than 4.7.4)' : '—') +
+      ' · last big change: v' + REBUILD_FROM + (chat.rebuiltWith ? ' · rebuilt with v' + chat.rebuiltWith : ''));
+    // Timing and the ideas.
+    const lr = chat.lastRun;
+    const reads = (chat.jobs || []).filter((j) => /^Read /.test(j.label || '') && j.ok);
+    L.push('Last update: ' + (lr ? ago(lr.at) + ', ' + Math.round(lr.ms / 1000) + ' s for ' + lr.replies + ' repl' + (lr.replies === 1 ? 'y' : 'ies') + ' (' + lr.requests + ' steps' + (lr.rebuild ? ', a rebuild' : '') + ')' : '—') +
+      ' · reading requests lately: ' + (reads.length ? Math.round(reads.reduce((a, j) => a + (j.ms || 0), 0) / reads.length / 1000) + ' s on average (' + reads.length + ')' : '—') +
+      ' · ideas: ' + (chat.directorIdeas ? chat.directorIdeas.ideas.length + ' written after reply ' + chat.directorIdeas.at : 'none yet') + ' (' + (settings.director || 'lively') + ')' +
+      ' · stall signs now: ' + (stallSigns(chat).lines.length) + ' · hold back: ' + (Number(settings.holdBack) || 0));
+    return L.join('\n') + '\n';
   }
   function buildStatePlan(chat) {
     if (chat.awaitingRebuild) return null;
@@ -9645,7 +9687,7 @@
         Object.keys(chat.state.threads).length + ' threads, ' + Object.keys(chat.state.secrets).length + ' secrets, ' + chat.state.moments.length + ' moments, ' + (chat.stateLog || []).length + ' changes · ' +
         (busy[chat.id] ? 'updating now: ' + ((progress[chat.id] || {}).step || '') + ' (' + ((progress[chat.id] || {}).done || 0) + ' of ' + ((progress[chat.id] || {}).total || '?') + ' steps)' : 'not updating') +
         (chat.stateReport ? ' · last update (' + chat.stateReport.replies + '): ' + chat.stateReport.applied + ' applied, ' + chat.stateReport.rejected.length + ' refused' : '') + '\n' +
-        'Sizes: ' + stateSizes(chat) + '\n' : '') +
+        'Sizes: ' + stateSizes(chat) + '\n' + stateDiagnostics(chat) : '') +
       'Memory health: ' + (chat ? memoryHealth(chat) : 'no chat') + '\n' +
       (chat && factsMode(chat) ? 'Fact quality: ' + factQualityText(chat) + '\n' : '') +
       (chat && factsMode(chat) ? sortingText(chat) : '') +

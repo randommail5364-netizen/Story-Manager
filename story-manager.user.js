@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.18.0
+// @version      4.19.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1864,73 +1864,108 @@
   // DeepSeek's strict tool format: the API itself only lets through answers that fit it (every
   // change has a reply number; kinds, fields and statuses are only the allowed words). One flat
   // change shape with every field (strict mode needs them all); unused fields are "" or [].
-  const STRICT_OPS = ['time', 'newScene', 'schedule', 'addChar', 'alias', 'rename', 'set', 'note', 'drop', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'addThread', 'step', 'status', 'addSecret', 'knows', 'moment', 'momentAfter', 'world', 'worldDrop', 'merge'];
   const enumOf = (xs) => ({ type: 'string', enum: [''].concat(xs) });
-  function strictTool() {
-    const str = { type: 'string' };
-    const strs = { type: 'array', items: { type: 'string' } };
-    const change = {
-      type: 'object', additionalProperties: false,
-      properties: {
-        op: { type: 'string', enum: STRICT_OPS }, at: { type: 'integer' },
-        type: { type: 'string', enum: [...INFO_TYPES] }, certainty: { type: 'string', enum: [...CERTAINTY] },
-        id: str, name: str, aliases: strs,
-        kind: enumOf([...CHAR_KINDS, ...THREAD_KINDS, ...KNOW_KINDS, 'thread', 'char', ...TIME_KINDS]),
-        date: str, days: { type: 'integer' }, hours: { type: 'integer' }, dayPart: enumOf(DAY_PARTS), time: str,
-        dueDate: str, inDays: { type: 'integer' }, within: { type: 'integer' }, repeat: enumOf([...REPEATS]), weekday: enumOf(WEEKDAYS), condition: str,
-        char: str, people: strs, field: enumOf([...CHAR_FIELDS]), item: str, text: str,
-        from: str, to: str, into: str, part: enumOf([...VIEW_PARTS, 'history', 'stands', ...GROUP_PARTS, 'impact', 'consequence', 'resolution', 'lingering']),
-        group: str, thread: str, status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]), scope: enumOf([...THREAD_SCOPES]),
-        how: str, quote: str, secret: str, belief: str, moment: str, impact: str, consequence: str, key: str,
-      },
-    };
-    change.required = Object.keys(change.properties);
+  // One set of field names for both forms. Fields that meant the same thing are merged:
+  //   target — the thread, secret, moment or group a change is about (merge: the duplicate);
+  //   to     — the other character (view, bond) or the one kept (merge);
+  //   date / days — a time change's date and days, or a thread's due date and "in N days";
+  //   name   — a character's or group's name, or a world fact's key;
+  //   how    — how it ended or was learned (for "believes": what they wrongly believe);
+  //   char   — the one character (who feels, who knows, whose secret, who joins);
+  //   people — owners, members, who is in a moment, who else knows a secret.
+  const STR = { type: 'string' };
+  const STRS = { type: 'array', items: { type: 'string' } };
+  const INT = { type: 'integer' };
+  const FIELD_TYPES = {
+    id: STR, name: STR, aliases: STRS, char: STR, people: STRS, to: STR, target: STR, item: STR, text: STR,
+    date: STR, days: INT, hours: INT, dayPart: enumOf(DAY_PARTS), time: STR, within: INT, repeat: enumOf([...REPEATS]), weekday: enumOf(WEEKDAYS), condition: STR,
+    field: enumOf([...CHAR_FIELDS]), status: enumOf([...THREAD_STATUS]), level: enumOf([...THREAD_LEVELS]), scope: enumOf([...THREAD_SCOPES]),
+    how: STR, quote: STR, impact: STR, consequence: STR,
+  };
+  const AFTER_PARTS = ['impact', 'consequence', 'resolution', 'lingering'];
+  // Each kind of change: its own fields (and its own allowed words for kind and part).
+  const OP_FORMS = {
+    newScene: { fields: ['text'] },
+    time: { fields: ['date', 'days', 'hours', 'dayPart', 'time'], kind: [...TIME_KINDS] },
+    schedule: { fields: ['target', 'date', 'days', 'within', 'repeat', 'weekday', 'condition'] },
+    addChar: { fields: ['id', 'name', 'aliases'], kind: [...CHAR_KINDS] },
+    alias: { fields: ['char', 'name'] }, rename: { fields: ['char', 'name'] },
+    set: { fields: ['char', 'field', 'text'] }, note: { fields: ['char', 'field', 'item', 'text'] }, drop: { fields: ['char', 'field', 'item'] },
+    view: { fields: ['char', 'to', 'text'], part: [...VIEW_PARTS] }, bond: { fields: ['char', 'to', 'text'], part: ['history', 'stands'] },
+    addGroup: { fields: ['id', 'name', 'people'] }, group: { fields: ['target', 'text'], part: [...GROUP_PARTS] },
+    join: { fields: ['target', 'char'] }, leave: { fields: ['target', 'char'] },
+    addThread: { fields: ['id', 'people', 'level', 'scope', 'text', 'date', 'days', 'within', 'repeat', 'weekday', 'condition'], kind: [...THREAD_KINDS] },
+    step: { fields: ['target', 'text'] }, status: { fields: ['target', 'status', 'how', 'quote'] },
+    addSecret: { fields: ['id', 'char', 'people', 'text'] }, knows: { fields: ['target', 'char', 'how', 'quote'], kind: [...KNOW_KINDS] },
+    moment: { fields: ['id', 'people', 'level', 'text', 'impact', 'consequence'] }, momentAfter: { fields: ['target', 'text'], part: AFTER_PARTS },
+    world: { fields: ['name', 'text'] }, worldDrop: { fields: ['name'] },
+    merge: { fields: ['target', 'to'], kind: ['thread', 'char'] },
+  };
+  const STRICT_OPS = Object.keys(OP_FORMS);
+  // The tool: "perKind" = one small form per kind of change (anyOf); "single" = one form with every field.
+  function strictTool(mode = 'single') {
+    const base = { at: INT, type: { type: 'string', enum: [...INFO_TYPES] }, certainty: { type: 'string', enum: [...CERTAINTY] } };
+    const form = (props) => ({ type: 'object', additionalProperties: false, properties: props, required: Object.keys(props) });
+    let item;
+    if (mode === 'perKind') {
+      item = { anyOf: Object.entries(OP_FORMS).map(([op, f]) => form(Object.assign({ op: { type: 'string', enum: [op] } }, base,
+        Object.fromEntries(f.fields.map((k) => [k, FIELD_TYPES[k]])), f.kind ? { kind: { type: 'string', enum: f.kind } } : {}, f.part ? { part: { type: 'string', enum: f.part } } : {}))) };
+    } else {
+      const kinds = [...new Set(Object.values(OP_FORMS).flatMap((f) => f.kind || []))];
+      const parts = [...new Set(Object.values(OP_FORMS).flatMap((f) => f.part || []))];
+      item = form(Object.assign({ op: { type: 'string', enum: STRICT_OPS } }, base, FIELD_TYPES, { kind: enumOf(kinds), part: enumOf(parts) }));
+    }
     return {
       type: 'function',
       function: {
         name: 'record_changes', strict: true,
         description: 'Record the changes the new replies make to the story state, and one line per reply.',
-        parameters: {
-          type: 'object', additionalProperties: false, required: ['notes', 'changes'],
-          properties: {
-            notes: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['reply', 'text'], properties: { reply: { type: 'integer' }, text: str } } },
-            changes: { type: 'array', items: change },
-          },
-        },
+        parameters: form({
+          notes: { type: 'array', items: form({ reply: INT, text: STR }) },
+          changes: { type: 'array', items: item },
+        }),
       },
     };
   }
   const STRICT_NOTE = [
     '',
-    'You answer through the record_changes tool. Every change has every field; leave the ones a change does not use empty ("" or []).',
-    '"item" is ONLY the id of a trait already in the state that another reply shows again; anything new goes in "text" (with "item" empty). A "step" must name an existing "thread".',
-    'In that format: "people" holds the owners of a thread, the members of a group, or who is in a moment; "char" is the one character a change is about',
-    '(for "knows": who knows; for "addSecret": whose secret; for "view": "char" is who feels it and "to" is about whom; for "bond": "char" and "to" are the two;',
-    'for "addGroup": "people" are its members; for "join"/"leave": "char" joins "group"; for "addSecret": "char" is whose secret it is and "people" everyone else who already knows it, e.g. the others who were there). For "merge" give "kind" ("thread" or "char"), "from" (the duplicate) and "into" (the one to keep); leave "to" empty.',
+    'You answer through the record_changes tool, with these field names:',
+    '"char" = the one character a change is about (who feels it in a view, who knows in knows, whose secret in addSecret, who joins in join/leave); "to" = the other character (view, bond) or, in merge, the one to keep;',
+    '"target" = the thread (step, status, schedule), the secret (knows), the moment (momentAfter), the group (group, join, leave) or, in merge, the duplicate;',
+    '"people" = owners of a thread, members of a group, who is in a moment, or everyone else who already knows a new secret;',
+    '"name" = a name, or a world fact\'s key; "date"/"days" = a time change\'s date and days, or a thread\'s due date and "in N days"; "how" = how it ended or was learned (for "believes": what they wrongly believe).',
+    'Leave fields a change does not use empty ("" or [] or 0). "item" is ONLY the id of a trait already in the state that another reply shows again; anything new goes in "text". A "step" must name an existing thread in "target".',
   ].join('\n');
-  // The flat strict change → the change the state's checks read (unused fields dropped).
+  // The tool's change → the change the state's checks read (unused fields dropped, merged fields placed).
   function fromStrict(x) {
     const c = {};
-    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length) && !(['days', 'hours', 'inDays', 'within'].includes(k) && v === 0)) c[k] = v;
+    for (const [k, v] of Object.entries(x || {})) if (v !== '' && !(Array.isArray(v) && !v.length) && !(['days', 'hours', 'within'].includes(k) && v === 0)) c[k] = v;
     const people = c.people || [];
     delete c.people;
+    const take = (from, to) => { if (c[from] !== undefined) { c[to] = c[from]; delete c[from]; } };
     switch (c.op) {
-      case 'view': c.from = c.char; delete c.char; break;
-      case 'bond': c.a = c.char; c.b = c.to; delete c.char; delete c.to; break;
-      case 'addThread': c.owners = people; break;
+      case 'view': take('char', 'from'); break;
+      case 'bond': take('char', 'a'); take('to', 'b'); break;
+      case 'addThread': c.owners = people; take('date', 'dueDate'); take('days', 'inDays'); break;
+      case 'schedule': take('target', 'thread'); take('date', 'dueDate'); take('days', 'inDays'); break;
+      case 'step': case 'status': case 'retext': take('target', 'thread'); break;
       case 'addGroup': c.members = people; break;
+      case 'group': case 'join': case 'leave': take('target', 'group'); break;
       case 'moment': c.who = people; break;
-      case 'knows': c.who = c.char; delete c.char; break;
-      case 'addSecret': c.owner = c.char; delete c.char; if (people.length) c.knowers = people; break;
-      case 'world': case 'worldDrop': if (!c.key && c.name) c.key = c.name; break;
-      case 'time': if (c.dayPart) c.part = c.dayPart; delete c.dayPart; break;
+      case 'momentAfter': take('target', 'moment'); break;
+      case 'knows': take('target', 'secret'); take('char', 'who'); if (c.kind === 'believes') take('how', 'belief'); break;
+      case 'addSecret': take('char', 'owner'); if (people.length) c.knowers = people; break;
+      case 'world': case 'worldDrop': take('name', 'key'); break;
+      case 'merge': take('target', 'from'); take('to', 'into'); break;
+      case 'time': take('dayPart', 'part'); break;
       default: break;
     }
     return c;
   }
-  // The strict format is used with DeepSeek's own API; if it is refused there, plain JSON instead.
-  let strictBroken = false;
-  const useStrict = () => !strictBroken && settings.provider === 'openai' && /(^|\/\/)api\.deepseek\.com/i.test(settings.baseUrl || '');
+  // The strict format is used with DeepSeek's own API: the small per-kind forms first; if DeepSeek
+  // refuses those, the single form; if it refuses that too, plain JSON (read leniently).
+  let strictLevel = 2; // 2: per-kind forms, 1: single form, 0: plain JSON
+  const useStrict = () => strictLevel > 0 && settings.provider === 'openai' && /(^|\/\/)api\.deepseek\.com/i.test(settings.baseUrl || '');
 
   // The keeper's answer: the JSON object in it (some models wrap it in text or ``` fences).
   function parseStateAnswer(out) {
@@ -1993,12 +2028,12 @@
       const strict = useStrict();
       const again = attempt ? '\n\n(Your last answer could not be read: ' + err + '.' + (strict ? ')' : ' Answer with valid JSON only.)') : '';
       let out;
-      const callOpts = strict ? { tool: strictTool() } : { json: true };
+      const callOpts = strict ? { tool: strictTool(strictLevel === 2 ? 'perKind' : 'single') } : { json: true };
       try {
         out = await callLLM(system + (strict ? STRICT_NOTE : ''), user + again, slot, callOpts);
       } catch (e) {
-        // The strict format refused (an old or other API): plain JSON from now on.
-        if (strict && /HTTP (400|404|422)\b/.test(String(e.message || e)) && !e.stopped) { strictBroken = true; attempt--; err = 'strict format not available'; continue; }
+        // The API refused this form: the next simpler one from now on (per-kind → single → plain JSON).
+        if (strict && /HTTP (400|404|422)\b/.test(String(e.message || e)) && !e.stopped) { strictLevel--; attempt--; err = 'that answer form is not available'; continue; }
         throw e;
       }
       checkStop();
@@ -2162,6 +2197,39 @@
     return out;
   }
 
+  // How many keeper requests reading these replies will take (for a rebuild: all of them, from
+  // nothing), counted the way the update really works. Returns { low, high, parts } — high allows
+  // for busy stretches whose answers have to be split.
+  function stateEstimate(chat, replies, rebuild) {
+    const items = replies.map((r) => ({ id: r.id, text: r.text, prompt: r.prompt || '' }));
+    const len = (r) => r.text.length + (r.prompt || '').length;
+    const read = stateChunks(items).length;
+    const startLog = rebuild ? [] : chat.log;
+    // Chapters: every chapterSize() replies or CHAPTER_CHARS of story (counting those waiting).
+    let chapters = 0, n = rebuild ? 0 : startLog.filter((e) => e.chapter == null).length, size = rebuild ? 0 : startLog.filter((e) => e.chapter == null).reduce((a, e) => a + replyLen(e), 0);
+    for (const r of items) { n++; size += len(r); if (n >= chapterSize() || size >= CHAPTER_CHARS) { chapters++; n = 0; size = 0; } }
+    const after = (rebuild ? 0 : chat.chapters.length) + chapters;
+    const shorts = settings.momentsShown === 'all' ? 0 : Math.max(0, after - FULL_CHAPTERS - (rebuild ? 0 : chat.chapters.filter((c) => c.short).length));
+    // Reviews: every REVIEW_EVERY replies or REVIEW_CHARS of story; each split by REVIEW_REQUEST_CHARS.
+    let reviews = 0, rn = 0, rsize = 0, part = 0;
+    const pending = rebuild ? [] : startLog.filter((e) => e.at > (chat.reviewAt || 0));
+    for (const e of pending) { rn++; rsize += replyLen(e); }
+    for (const r of items) {
+      rn++; rsize += len(r);
+      if (rn >= REVIEW_EVERY || rsize >= REVIEW_CHARS) { reviews += Math.max(1, Math.ceil(rsize / REVIEW_REQUEST_CHARS)); part++; rn = 0; rsize = 0; }
+    }
+    const roles = part + (rebuild || chat.rolesAt == null ? 1 : 0);
+    const mains = Math.max(1, ((chat.setupCast && chat.setupCast.cast) || []).filter((c) => c.main).length || (rebuild ? 3 : stateMainChars(chat).length));
+    const portraits = rebuild ? mains : Math.min(mains, Math.ceil(items.length / 25));
+    const totalChars = items.reduce((a, r) => a + len(r), 0);
+    const ideas = (settings.director || 'lively') === 'off' ? 0 : Math.max(items.length ? 1 : 0, Math.floor(Math.max(items.length / DIRECTOR_EVERY, totalChars / DIRECTOR_CHARS)));
+    const cast = !chat.setupCast || rebuild ? 1 : 0;
+    const low = read + chapters + shorts + reviews + roles + portraits + ideas + cast;
+    // Busy stretches: some reading answers run out of room and are split (about one in five, from use).
+    const high = low + Math.ceil(read * 0.25);
+    return { low, high, parts: { read, chapters, shorts, reviews, roles, portraits, ideas, cast } };
+  }
+
   // Reads what is new (or, for a rebuild, the whole chat from the start) into the state.
   async function updateState(id, msgs, { force = false, noHold = false } = {}) {
     const chat = await getChat(id, true);
@@ -2187,7 +2255,7 @@
     activeChatId = id;
     setStatus();
     const chunks = stateChunks(todo);
-    progress[id] = { done: 0, total: chunks.length + Math.floor((stages(chat).unchaptered + todo.length) / chapterSize()), step: 'Starting…' };
+    progress[id] = { done: 0, total: stateEstimate(chat, todo, force).low, step: 'Starting…' };
     renderPanel();
     const job = async (kind, label, fn) => {
       const t0 = Date.now();
@@ -2623,7 +2691,8 @@
     const n = chat.log.length || 1;
     return 'pinned message ' + pinned.toLocaleString() + ' characters (about ' + tok(pinned) + ' tokens) · keeper\'s view of the state ' + tok(view) + ' tokens (' +
       Math.round(view / 3.5 / KEEPER_CONTEXT_TOKENS * 100) + '% of its context before any replies) · growth about ' + Math.round(pinned / n * 100).toLocaleString() + ' characters per 100 replies · ' +
-      (chat.stateLog || []).length + ' changes, ' + Object.keys(chat.statePortraits || {}).length + ' portraits, last review after reply ' + (chat.reviewAt || 0);
+      (chat.stateLog || []).length + ' changes, ' + Object.keys(chat.statePortraits || {}).length + ' portraits, last review after reply ' + (chat.reviewAt || 0) +
+      ' · keeper answer form: ' + (!useStrict() ? (strictLevel === 0 ? 'plain JSON (the strict forms were refused)' : 'plain JSON') : strictLevel === 2 ? 'small per-kind forms' : 'single form (the per-kind forms were refused)');
   }
   function buildStatePlan(chat) {
     if (chat.awaitingRebuild) return null;
@@ -8612,12 +8681,14 @@
           return;
         }
         if (rebuild) {
-          const parts = estimate(newChat(chat.id), msgs).total;
+          const est = stateMode(chat) ? stateEstimate(chat, storyReplies(chat, msgs), true) : null;
+          const parts = est ? est.low : estimate(newChat(chat.id), msgs).total;
           const cost = settings.provider === 'miniapps'
             ? ' Each one uses MiniApps credits.'
             : '';
-          if (!confirm('Rebuild the memory from all ' + msgs.length + ' messages? This takes about ' + parts +
-            ' memory-keeper request' + (parts === 1 ? '' : 's') + '.' + cost +
+          const detail = est ? ' (' + [['reading', est.parts.read], ['chapters', est.parts.chapters + est.parts.shorts], ['reviews', est.parts.reviews], ['portraits', est.parts.portraits], ['ideas, roles and cast', est.parts.ideas + est.parts.roles + est.parts.cast]].filter(([, x]) => x).map(([w, x]) => x + ' ' + w).join(', ') + ')' : '';
+          if (!confirm('Rebuild the memory from all ' + msgs.length + ' messages? This takes about ' + (est && est.high > est.low ? est.low + '–' + est.high : parts) +
+            ' memory-keeper request' + (parts === 1 ? '' : 's') + detail + '.' + cost +
             ' (Pinned facts, entries marked "Always send" and facts you added yourself are kept.)')) return;
           // A classic story is rebuilt in the facts format, if the user agrees.
           const toFacts = !stateMode(chat) && !factsMode(chat) && confirm('Rebuild this story in the new facts format? (Recommended: the characters are built from facts taken out of every reply.) Cancel keeps the classic format.');

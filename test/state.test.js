@@ -442,8 +442,9 @@ const pipe = new Function('stub', core + `
   const busy = {};
   const makeChapter = (...a) => stub.makeChapter(...a);
   const SM_VERSION = '9.9.9';
+  const FULL_CHAPTERS = 8;
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stateEstimate, rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -604,38 +605,61 @@ test2('the keeper answers with one-line notes (older answers with summaries stil
   assert.deepStrictEqual(P.parseStateAnswer('{"summaries":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
 });
 
-test2('the strict format: every field required, nothing extra, and its flat changes read back as normal changes', () => {
-  const tool = P.strictTool();
-  assert(tool.function.strict === true);
-  const walk = (o) => { if (o && o.type === 'object') { assert.strictEqual(o.additionalProperties, false); assert.deepStrictEqual(o.required.slice().sort(), Object.keys(o.properties).sort()); Object.values(o.properties).forEach(walk); } if (o && o.type === 'array') walk(o.items); };
-  walk(tool.function.parameters);
-  const flat = (x) => Object.assign(Object.fromEntries(Object.entries(tool.function.parameters.properties.changes.items.properties).map(([k, v]) => [k, v.type === 'array' ? [] : v.type === 'integer' ? 0 : ''])), x);
-  assert.deepStrictEqual(P.fromStrict(flat({ op: 'view', at: 3, type: 'event', certainty: 'explicit', char: 'mira', to: 'ren', part: 'feelings', text: 'loves him' })),
-    { op: 'view', at: 3, type: 'event', certainty: 'explicit', from: 'mira', to: 'ren', part: 'feelings', text: 'loves him' });
-  assert.deepStrictEqual(P.fromStrict(flat({ op: 'addThread', at: 2, type: 'event', certainty: 'explicit', id: 'trip', people: ['mira'], kind: 'promise', text: 'a trip' })).owners, ['mira']);
-  assert.strictEqual(P.fromStrict(flat({ op: 'knows', at: 2, type: 'event', certainty: 'explicit', secret: 's', char: 'ren', kind: 'knows', quote: 'x' })).who, 'ren');
-  assert.deepStrictEqual(P.fromStrict(flat({ op: 'bond', at: 2, type: 'event', certainty: 'explicit', char: 'a', to: 'b', part: 'stands', text: 'x' })), { op: 'bond', at: 2, type: 'event', certainty: 'explicit', a: 'a', b: 'b', part: 'stands', text: 'x' });
+test2('the strict forms: every field required and nothing extra (single form, and every per-kind form); merged field names land in the right place', () => {
+  const walk = (o) => { if (!o) return; if (o.anyOf) return o.anyOf.forEach(walk); if (o.type === 'object') { assert.strictEqual(o.additionalProperties, false); assert.deepStrictEqual(o.required.slice().sort(), Object.keys(o.properties).sort()); Object.values(o.properties).forEach(walk); } if (o.type === 'array') walk(o.items); };
+  for (const mode of ['single', 'perKind']) { const tool = P.strictTool(mode); assert(tool.function.strict === true); walk(tool.function.parameters); }
+  assert(P.strictTool('perKind').function.parameters.properties.changes.items.anyOf.length >= 20);
+  const base = { at: 3, type: 'event', certainty: 'explicit' };
+  const f = (x) => P.fromStrict(Object.assign({}, base, x));
+  assert.deepStrictEqual(f({ op: 'view', char: 'mira', to: 'ren', part: 'feelings', text: 'loves him' }), Object.assign({}, base, { op: 'view', from: 'mira', to: 'ren', part: 'feelings', text: 'loves him' }));
+  assert.deepStrictEqual(f({ op: 'bond', char: 'a', to: 'b', part: 'stands', text: 'x' }), Object.assign({}, base, { op: 'bond', a: 'a', b: 'b', part: 'stands', text: 'x' }));
+  const th = f({ op: 'addThread', id: 'trip', people: ['mira'], kind: 'promise', text: 'a trip', date: '2025-06-20', days: 0, scope: 'story' });
+  assert(th.owners[0] === 'mira' && th.dueDate === '2025-06-20' && th.date === undefined && th.days === undefined);
+  assert.deepStrictEqual(f({ op: 'schedule', target: 'trip', days: 3 }), Object.assign({}, base, { op: 'schedule', thread: 'trip', inDays: 3 }));
+  const k = f({ op: 'knows', target: 'sec', char: 'ren', kind: 'believes', how: 'it is a love note' });
+  assert(k.secret === 'sec' && k.who === 'ren' && k.belief === 'it is a love note');
+  const m = f({ op: 'merge', kind: 'thread', target: 'dup', to: 'keep' });
+  assert(m.from === 'dup' && m.into === 'keep' && m.to === undefined);
+  assert.strictEqual(f({ op: 'world', name: 'the city', text: 'rainy' }).key, 'the city');
+  assert.strictEqual(f({ op: 'time', kind: 'advance', days: 1, dayPart: 'morning' }).part, 'morning');
 });
 
-test2('with DeepSeek the strict format is asked for; if the API refuses it, plain JSON from then on', async () => {
-  const tool = P.strictTool();
-  const blank = Object.fromEntries(Object.entries(tool.function.parameters.properties.changes.items.properties).map(([k, v]) => [k, v.type === 'array' ? [] : v.type === 'integer' ? 0 : '']));
+test2('the estimate counts what the update really does: reading, chapters, reviews, portraits, ideas', () => {
+  const chat = newStory();
+  const replies = Array.from({ length: 100 }, (_, i) => ({ id: 'a' + i, text: 'x'.repeat(4000), prompt: 'y'.repeat(100) }));
+  const e = P.stateEstimate(chat, replies, true);
+  assert.strictEqual(e.parts.read, 20, 'batches of 5 replies');
+  assert.strictEqual(e.parts.chapters, 20, 'a chapter every 5 replies');
+  assert.strictEqual(e.parts.reviews, 4, 'a review every 25 replies');
+  assert(e.high > e.low && e.low >= 20 + 20 + 4);
+  const long = Array.from({ length: 10 }, (_, i) => ({ id: 'b' + i, text: 'x'.repeat(20000) }));
+  const e2 = P.stateEstimate(chat, long, true);
+  assert.strictEqual(e2.parts.read, 10, 'long replies one per request');
+  assert.strictEqual(e2.parts.chapters, 5, 'a chapter every 40,000 characters');
+  assert.strictEqual(e2.parts.reviews, 2, 'a review at 150,000 characters (split into two requests)');
+});
+
+
+test2('with DeepSeek: the small per-kind forms first; if the API refuses them, the single form; if it refuses that, plain JSON', async () => {
+  const blank = (op) => Object.assign({ op, at: 1, type: 'event', certainty: 'explicit' });
   Object.assign(stub.settings, { provider: 'openai', baseUrl: 'https://api.deepseek.com/v1' });
   const seen = [];
   const prev = stub.callLLM;
   stub.callLLM = async (system, user, slot, opts) => {
-    seen.push(opts.tool ? 'strict' : 'json');
-    if (seen.length === 1) return JSON.stringify({ notes: [{ reply: 1, text: 'Ren arrives.' }], changes: [Object.assign({}, blank, { op: 'addChar', at: 1, type: 'event', certainty: 'explicit', id: 'ren', name: 'Ren', kind: 'person' })] });
-    if (seen.length === 2) throw new Error('HTTP 400: unknown parameter');
-    return JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'mira', name: 'Mira', at: 2 }] });
+    const form = !opts.tool ? 'json' : opts.tool.function.parameters.properties.changes.items.anyOf ? 'perKind' : 'single';
+    seen.push(form);
+    const n = seen.length;
+    if (n === 1) return JSON.stringify({ notes: [{ reply: 1, text: 'Ren arrives.' }], changes: [Object.assign(blank('addChar'), { id: 'ren', name: 'Ren', aliases: [], kind: 'person' })] });
+    if (n === 2 || n === 4) throw new Error('HTTP 400: unknown parameter');
+    return JSON.stringify({ notes: [], changes: [{ op: 'addChar', id: 'p' + n, name: 'P' + n, at: Number((user.match(/\[R(\d+)\]/) || [])[1]) }] });
   };
   try {
     const chat = newStory();
     await P.readIntoState(chat, [{ id: 'a1', at: 1, text: 'Ren arrives.' }]);
-    assert(chat.state.chars.ren && chat.log[0].text === 'Ren arrives.');
-    await P.readIntoState(chat, [{ id: 'a2', at: 2, text: 'Mira arrives.' }]);
-    assert(chat.state.chars.mira);
-    assert.deepStrictEqual(seen, ['strict', 'strict', 'json']);
+    await P.readIntoState(chat, [{ id: 'a2', at: 2, text: 'x' }]);
+    await P.readIntoState(chat, [{ id: 'a3', at: 3, text: 'y' }]);
+    assert.deepStrictEqual(seen, ['perKind', 'perKind', 'single', 'single', 'json']);
+    assert(chat.state.chars.ren && chat.state.chars.p3 && chat.state.chars.p5);
   } finally { stub.callLLM = prev; Object.assign(stub.settings, { provider: undefined, baseUrl: undefined }); }
 });
 

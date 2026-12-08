@@ -444,7 +444,7 @@ const pipe = new Function('stub', core + `
   const SM_VERSION = '9.9.9';
   const FULL_CHAPTERS = 8;
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stateEstimate, rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stateEstimate, rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges, spotlight };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
@@ -1087,6 +1087,28 @@ test2('sync: changes that touch only the story state (edits, reviews, portraits,
   const k2 = key(chat);
   chat.writer = { device: 'd2', at: 1 };
   assert.notStrictEqual(key(chat), k2, 'which device is writing syncs');
+});
+
+test2('spotlight: the quietest marked romantic interests go in the pinned message; mentions and being somewhere do not count', () => {
+  const chat = newStory();
+  const names = ['Ana', 'Bea', 'Cai', 'Dee', 'Eve'];
+  chat.log = Array.from({ length: 20 }, (_, i) => ({ id: 'r' + (i + 1), text: '' }));
+  const ch = [{ op: 'addChar', id: 'me', name: 'Me', at: 1 }].concat(names.map((n) => ({ op: 'addChar', id: n.toLowerCase(), name: n, at: 1 })));
+  for (const c of ch) Object.assign(c, { type: 'event', certainty: 'explicit' }); const r0 = P.applyChanges(chat.state, ch, { maxAt: 1 }); chat.state = r0.state; chat.stateLog.push(...ch);
+  const later = [{ op: 'set', char: 'ana', field: 'doing', text: 'singing', at: 18 }, { op: 'set', char: 'bea', field: 'feeling', text: 'tired', at: 15 },
+    { op: 'moment', who: ['cai', 'me'], text: 'a talk', at: 12 }, { op: 'set', char: 'dee', field: 'where', text: 'the studio', at: 19 },
+    { op: 'addThread', id: 't1', owners: ['dee'], kind: 'goal', text: 'win the audition', at: 5 }];
+  chat.stateLog.push(...later);
+  for (const n of names) chat.state.chars[n.toLowerCase()].romance = true;
+  chat.state.mc = { id: 'me', by: 'user' };
+  chat.state.threads.t1 = { id: 't1', owners: ['dee'], text: 'win the audition', status: 'open', openedAt: 5, steps: [] };
+  const sp = P.spotlight(chat);
+  assert.deepStrictEqual(sp.quiet.map((x) => x.c.name), ['Dee', 'Eve', 'Cai']);
+  assert.strictEqual(sp.quiet[0].hook, 'win the audition');
+  const t = P.statePinned(chat);
+  assert(/## Spotlight[\s\S]*private scene[\s\S]*- Dee \(last in the spotlight 19 replies ago; their own: win the audition\)/.test(t), t);
+  chat.state.chars.eve.romance = false; chat.state.chars.dee.romance = false;
+  assert(!/## Spotlight/.test(P.statePinned(chat)), 'fewer than 4 marked: no spotlight');
 });
 
 (async () => {

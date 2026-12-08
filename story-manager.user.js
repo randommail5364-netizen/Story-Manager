@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.20.0
+// @version      4.21.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2433,6 +2433,36 @@
     }
     return at;
   }
+  // Spotlight: the characters the user marked as romantic interests (not the MC), quietest first —
+  // by the last reply where they themselves did, felt or wanted something, showed how they see
+  // someone, or were part of a story moment. Only being where others are, or being mentioned,
+  // does not count. Used by the pinned message so shared scenes lean towards whoever has had the
+  // least attention, without adding anyone to a private scene.
+  const SPOTLIGHT_MIN = 4, SPOTLIGHT_SHOW = 3;
+  function spotlight(chat) {
+    const s = chat.state;
+    const me = (s.mc || {}).id;
+    const marked = Object.values(s.chars).filter((c) => c.kind === 'person' && c.romance === true && c.id !== me);
+    if (marked.length < SPOTLIGHT_MIN) return { marked: marked.length, quiet: [] };
+    const at = {};
+    const note = (id, n) => { if (s.chars[id] && n > (at[id] || 0)) at[id] = n; };
+    for (const c of chat.stateLog || []) {
+      if (c.op === 'addChar' && c.id) note(c.id, c.at);
+      if (c.op === 'set' && ['doing', 'feeling', 'wants'].includes(c.field)) note(c.char, c.at);
+      if (c.op === 'view') note(c.from, c.at);
+      if (c.op === 'moment') for (const w of c.who || []) note(w, c.at);
+    }
+    const now = chat.log.length;
+    const all = marked.map((c) => ({ c, at: at[c.id] || 0, ago: now - (at[c.id] || 0) })).sort((a, b) => b.ago - a.ago || a.c.name.localeCompare(b.c.name));
+    // Something of their own to come back with: their newest open thread, else what they want now.
+    const hook = (id) => {
+      const t = Object.values(s.threads).filter((x) => !CLOSED_STATUS.has(x.status) && (x.owners || []).includes(id)).sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0))[0];
+      if (t) return t.text;
+      const w = (s.chars[id].fields.wants || []).filter((i) => !i.retired)[0];
+      return w ? 'wants ' + w.text : '';
+    };
+    return { marked: marked.length, all, quiet: all.slice(0, SPOTLIGHT_SHOW).filter((x) => x.ago > 0).map((x) => Object.assign(x, { hook: hook(x.c.id) })) };
+  }
   // Everyone (but the central character) with their last proper scene and how they and the central
   // character see each other, for the keeper to tell who the romantic interests are.
   function castByLastScene(chat) {
@@ -2634,6 +2664,9 @@
     else if (time) nowLines.push('- Time: ' + time.text);
     for (const [c, at] of here) nowLines.push('- ' + c.name + ' (as of reply ' + at + (clk ? ', ' + agoText(s, at) : '') + '): ' + nowOf(c).map(([f, i]) => (f === 'feeling' ? 'feeling ' : '') + i.text).join('; '));
     if (nowLines.length) out.push('## Now\n' + nowLines.join('\n'));
+    const spot = spotlight(chat).quiet;
+    if (spot.length) out.push('## Spotlight\n(The romantic interests who have had the least of the story lately. In a shared scene — work, a meal, a group outing — everyone who would naturally be there is there, but give these more of the moment: their own lines, actions, feelings, a moment with the user\'s character. In a private scene the user chose with someone, do not add anyone. Never bring someone in without a reason, never make it a roll call, and being mentioned is not being in the story.)\n' +
+      spot.map((x) => '- ' + x.c.name + ' (last in the spotlight ' + x.ago + ' repl' + (x.ago === 1 ? 'y' : 'ies') + ' ago' + (x.hook ? '; their own: ' + x.hook : '') + ')').join('\n'));
     const order = { active: 0, waiting: 1, dormant: 2 };
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])
       .sort((a, b) => order[a[1]] - order[b[1]] || ({ major: 0, minor: 1, routine: 2 }[a[0].level] - { major: 0, minor: 1, routine: 2 }[b[0].level]) || a[0].openedAt - b[0].openedAt);
@@ -2718,6 +2751,7 @@
     const rom = Object.values(s.chars || {}).filter((c) => c.romance !== undefined);
     L.push('Roles: MC ' + (s.mc ? name(s.mc.id) + ' (' + (s.mc.by === 'user' ? 'set by you' : 'suggested') + ')' : 'none yet') + ' · romantic interests: ' +
       (rom.map((c) => c.name + (c.romance ? '' : ' (marked NOT)') + (c.romanceBy === 'user' ? ' (you)' : ' (suggested)')).join(', ') || 'none') + ' · last suggestion after reply ' + (chat.rolesAt == null ? '—' : chat.rolesAt) +
+      ' · spotlight: ' + (() => { const sp = spotlight(chat); return sp.marked < SPOTLIGHT_MIN ? 'off (' + sp.marked + ' marked, needs ' + SPOTLIGHT_MIN + ')' : sp.all.map((x) => x.c.name + ' ' + x.ago).join(', ') + ' (replies since; pinned: ' + (sp.quiet.map((x) => x.c.name).join(', ') || 'none') + ')'; })() +
       ' · cast from the first message: ' + (((chat.setupCast || {}).cast || []).length) + ' (' + (((chat.setupCast || {}).cast || []).filter((c) => c.main).map((c) => c.name).join(', ') || 'no main') + ')');
     // Devices and sync.
     L.push('Devices: this one ' + (deviceId || '?') + ' · writing device for this story: ' + (chat.writer ? chat.writer.device + (chat.writer.device === deviceId ? ' (this one)' : '') + ', claimed ' + ago(chat.writer.at) : 'none yet') +

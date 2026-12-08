@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.21.0
+// @version      4.22.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -894,6 +894,19 @@
     return v;
   }
 
+  // Is this story, as it is now and fully built, saved on GitHub? A plain yes, or no and why.
+  function onGitHub(chat) {
+    if (!settings.githubToken || !settings.githubToken.trim()) return { yes: false, why: 'sync is off' };
+    if (storageFailed) return { yes: false, why: 'saved data could not be read' };
+    if (busy[chat.id]) return { yes: false, why: 'still updating' };
+    if (chat.awaitingRebuild) return { yes: false, why: 'waiting for a rebuild' };
+    const hold = Math.max(0, Number(settings.holdBack) || 0);
+    const waiting = waitingReplies(chat) - hold;
+    if (waiting > 0) return { yes: false, why: waiting + ' repl' + (waiting === 1 ? 'y' : 'ies') + ' not read yet' };
+    if (sync.state === 'error') return { yes: false, why: 'the last sync failed' };
+    if ((chat.changedAt || 0) > (chat.syncedAt || 0)) return { yes: false, why: sync.running ? 'uploading' : 'changes waiting to upload' };
+    return { yes: true, why: '' };
+  }
   function scheduleSync() {
     if (!settings.githubToken || !settings.githubToken.trim()) return;
     clearTimeout(sync.timer);
@@ -1005,12 +1018,14 @@
         sync.state = 'ok';
         sync.at = Date.now();
         sync.error = '';
+        if (names.length) renderPanel();
         if (loaded) { if (currentId && remote[currentId]) toast('Loaded the newer memory from your other device'); renderPanel(); }
         // Redrawn at once, so the Settings form shows them (and cannot save the old values back).
         if (settingsLoaded) { toast('Loaded your settings from your other device'); renderPanel(true); }
       } catch (e) {
         sync.state = 'error';
         sync.error = String(e.message || e).slice(0, 200);
+        try { renderPanel(); } catch (x) { /* the panel is not set up yet */ }
       } finally {
         sync.running = null;
       }
@@ -8893,6 +8908,7 @@
     return el('div', {},
       el('div', { class: 'status' },
         el('div', {}, el('b', {}, chat.title || 'Chat'), ' · ', chat.id.slice(0, 8)),
+        (() => { const g = onGitHub(chat); return el('div', {}, 'On GitHub: ', el('b', {}, g.yes ? '✓ Yes' : '✗ No'), g.yes ? '' : ' (' + g.why + ')'); })(),
         versionLine(chat),
         formatLine(chat),
         (() => {
@@ -9716,6 +9732,7 @@
           ', bot last active ' + (helperWait.lastActivity ? Math.round((Date.now() - helperWait.lastActivity) / 1000) + 's ago' : 'never') : ''),
       'Storage: ' + (storageFailed ? 'FAILED — ' + storageFailed + '; nothing is saved until you reload' : hasGM ? 'Tampermonkey' : hasGMLegacy ? 'Tampermonkey (old style)' : 'browser') + '\n' +
       'Settings: saved here ' + (settings.settingsAt ? ago(settings.settingsAt) + ' (' + new Date(settings.settingsAt).toLocaleString() + ')' : 'never') +
+        ' · this story on GitHub: ' + (!chat ? '—' : (() => { const g = onGitHub(chat); return g.yes ? 'yes' : 'no (' + g.why + ')'; })() + ', changed ' + ago(chat.changedAt) + ', uploaded ' + ago(chat.syncedAt)) + ', last sync ' + ago(sync.at) + (sync.error ? ' (error: ' + sync.error + ')' : '') +
         ' · on GitHub: ' + (!settings.githubToken ? 'sync off' : sync.remoteSettings ? 'saved ' + new Date(sync.remoteSettings.at).toLocaleString() + ', keeper ' + sync.remoteSettings.keeper : 'none yet') + '\n' +
       (chat && stateMode(chat) ? 'Story state: ' + (chat.awaitingRebuild ? 'waiting for "Rebuild from whole chat" (made by the old version) · ' : '') + Object.keys(chat.state.chars).length + ' characters, ' +
         Object.keys(chat.state.threads).length + ' threads, ' + Object.keys(chat.state.secrets).length + ' secrets, ' + chat.state.moments.length + ' moments, ' + (chat.stateLog || []).length + ' changes · ' +

@@ -1111,6 +1111,19 @@ test2('spotlight: the quietest marked romantic interests go in the pinned messag
   assert(!/## Spotlight/.test(P.statePinned(chat)), 'fewer than 4 marked: no spotlight');
 });
 
+test2('On GitHub: yes only when this story, fully read, is uploaded; otherwise no and why', () => {
+  const grab = (name) => { const a = src.indexOf('  function ' + name + '('); let d = 0; for (let i = src.indexOf('{', a); i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(a, i + 1); } };
+  const env = { settings: { githubToken: 't', holdBack: 0 }, sync: { state: 'ok' }, busy: {}, waiting: 0 };
+  const f = new Function('env', 'const settings = env.settings, sync = env.sync, busy = env.busy, storageFailed = false; const waitingReplies = () => env.waiting;\n' + grab('onGitHub') + '\nreturn onGitHub;')(env);
+  const chat = { id: 'c', changedAt: 5, syncedAt: 5 };
+  assert(f(chat).yes);
+  chat.changedAt = 6; assert.strictEqual(f(chat).why, 'changes waiting to upload');
+  chat.syncedAt = 6; env.waiting = 2; assert.strictEqual(f(chat).why, '2 replies not read yet');
+  env.waiting = 0; env.busy.c = 1; assert.strictEqual(f(chat).why, 'still updating');
+  env.busy = {}; env.sync.state = 'error'; assert.strictEqual(f(Object.assign({}, chat, { id: 'x' })).why, 'the last sync failed');
+  env.settings.githubToken = ''; assert.strictEqual(f(chat).why, 'sync is off');
+});
+
 (async () => {
   for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
   console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');

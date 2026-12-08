@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.22.0
+// @version      4.22.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2680,7 +2680,7 @@
     for (const [c, at] of here) nowLines.push('- ' + c.name + ' (as of reply ' + at + (clk ? ', ' + agoText(s, at) : '') + '): ' + nowOf(c).map(([f, i]) => (f === 'feeling' ? 'feeling ' : '') + i.text).join('; '));
     if (nowLines.length) out.push('## Now\n' + nowLines.join('\n'));
     const spot = spotlight(chat).quiet;
-    if (spot.length) out.push('## Spotlight\n(The romantic interests who have had the least of the story lately. In a shared scene — work, a meal, a group outing — everyone who would naturally be there is there, but give these more of the moment: their own lines, actions, feelings, a moment with the user\'s character. In a private scene the user chose with someone, do not add anyone. Never bring someone in without a reason, never make it a roll call, and being mentioned is not being in the story.)\n' +
+    if (spot.length) out.push('## Spotlight\n(The romantic interests who have had the least of the story lately. In a shared scene — work, a meal, a group outing — everyone who would naturally be there is there, but give these more of the moment: more of their own dialogue (they speak up, ask, tease, disagree, talk to each other, not only answer), their own actions and feelings. Every few replies, one of them takes the lead with the user\'s character on their own: asks for a date, suggests time alone, flirts openly, makes a romantic or intimate move, or starts a plan of their own; the user\'s character still decides how to answer. In a private scene the user chose with someone, do not add anyone. Never bring someone in without a reason, never make it a roll call, and being mentioned is not being in the story.)\n' +
       spot.map((x) => '- ' + x.c.name + ' (last in the spotlight ' + x.ago + ' repl' + (x.ago === 1 ? 'y' : 'ies') + ' ago' + (x.hook ? '; their own: ' + x.hook : '') + ')').join('\n'));
     const order = { active: 0, waiting: 1, dormant: 2 };
     const open = Object.values(s.threads).filter((t) => !CLOSED_STATUS.has(t.status)).map((t) => [t, threadStatus(t, now)])

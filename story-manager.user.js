@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.22.3
+// @version      4.23.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -301,9 +301,20 @@
       }, win.history);
     }
 
+    // A chat's messages always come straight from MiniApps. MiniApps does not mark them "do not
+    // store", so a phone that brings a tab back gives the page its saved copy from when the page was
+    // first opened, without the replies since (seen in Diagnostics: "SAVED COPY … MISSING").
+    const FRESH_RE = /\/conversations\/[0-9a-f-]{36}(\/messages[^?#]*)?([?#]|$)|\/chat-messages\//i;
+    const freshOnly = (u) => { try { return /(^|\.)miniapps\.ai$/i.test(new win.URL(String(u), win.location.href).hostname) && FRESH_RE.test(String(u)); } catch (e) { return false; } };
+
     // --- fetch ---
     win.fetch = expFn(function (input, init) {
       let info = null;
+      try {
+        const fu = typeof input === 'string' ? input : (input && input.url) || String(input);
+        const fm = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+        if (fm === 'GET' && freshOnly(fu) && !(init && init.cache)) { init = toPage(Object.assign({}, init, { cache: 'no-store' })); }
+      } catch (e) { /* leave the request as it is */ }
       try {
         bump('fetch');
         const url = typeof input === 'string' ? input : (input && input.url) || String(input);
@@ -477,7 +488,8 @@
       try { req = JSON.parse(ev.detail); } catch (e) { return; }
       const headers = Object.assign({ Accept: 'application/json, text/plain, */*' }, state.headers);
       const opts = { method: req.method || 'GET', headers, credentials: 'include' };
-      if (req.cache) opts.cache = req.cache; // e.g. 'no-store': straight from MiniApps, never the browser's saved copy
+      // Story Manager's own reads always come straight from MiniApps, never the browser's saved copy.
+      opts.cache = req.cache || (opts.method === 'GET' ? 'no-store' : 'default');
       if (req.body !== undefined) {
         headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(req.body);

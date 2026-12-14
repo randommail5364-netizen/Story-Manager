@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.22.2
+// @version      4.22.3
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -477,6 +477,7 @@
       try { req = JSON.parse(ev.detail); } catch (e) { return; }
       const headers = Object.assign({ Accept: 'application/json, text/plain, */*' }, state.headers);
       const opts = { method: req.method || 'GET', headers, credentials: 'include' };
+      if (req.cache) opts.cache = req.cache; // e.g. 'no-store': straight from MiniApps, never the browser's saved copy
       if (req.body !== undefined) {
         headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(req.body);
@@ -3154,7 +3155,7 @@
   // Talking to the MiniApps API through the page hook
   // ---------------------------------------------------------------------------
 
-  function rpc(method, path, body) {
+  function rpc(method, path, body, cache) {
     return new Promise((resolve, reject) => {
       const id = Math.random().toString(36).slice(2);
       const evName = 'smx:rpc:' + id;
@@ -3174,7 +3175,7 @@
         resolve(json);
       }
       document.addEventListener(evName, onRes);
-      document.dispatchEvent(new CustomEvent('smx:rpc', { detail: JSON.stringify({ id, method, path, body }) }));
+      document.dispatchEvent(new CustomEvent('smx:rpc', { detail: JSON.stringify({ id, method, path, body, cache }) }));
     });
   }
 
@@ -7857,9 +7858,46 @@
         await Store.set('learned', learned);
       }
     }
+    if (conv.inUrl && d.method === 'GET' && !NOT_MESSAGE_LIST.test(d.url)) noteSiteHistory(conv.id, d.url, msgs);
     setCurrent(conv.id);
     await syncChat(conv.id, remember(conv.id, msgs), { final: false });
   });
+
+  // How this page was loaded and where the chat history it shows came from (Diagnostics only:
+  // nothing here changes what the page does). A tab the browser brought back may show a saved copy
+  // of the history from when the page was first opened, without the replies that came in after.
+  const pageLoad = { nav: '', restoredAt: 0, site: null, fresh: null };
+  try { const n = performance.getEntriesByType('navigation')[0]; pageLoad.nav = n ? n.type : ''; } catch (e) { /* unknown */ }
+  try { window.addEventListener('pageshow', (e) => { if (e.persisted) pageLoad.restoredAt = Date.now(); }); } catch (e) { /* unknown */ }
+  function cacheOf(url) {
+    try {
+      const e = performance.getEntriesByName(url).pop();
+      if (!e) return 'not in the browser\'s list';
+      if (e.transferSize === 0 && e.decodedBodySize > 0) return 'the browser\'s SAVED COPY';
+      if (e.transferSize > 0) return 'fresh from MiniApps';
+      return 'unknown (the browser does not say)';
+    } catch (e) { return 'unknown'; }
+  }
+  function noteSiteHistory(id, url, msgs) {
+    if (pageLoad.site && pageLoad.site.id === id && !(pageLoad.restoredAt > pageLoad.site.at)) return; // the first load only
+    pageLoad.site = { id, at: Date.now(), url, count: msgs.length, ids: new Set(msgs.map((m) => m.id)), from: cacheOf(url) };
+    pageLoad.fresh = null;
+    setTimeout(async () => {
+      try {
+        const data = await rpc('GET', url, undefined, 'no-store');
+        const m = extractMessages(data);
+        pageLoad.fresh = { at: Date.now(), count: m.length, missing: m.filter((x) => !pageLoad.site.ids.has(x.id)).length };
+      } catch (e) { pageLoad.fresh = { error: String(e.message || e).slice(0, 120) }; }
+    }, 5000 * TIME_SCALE);
+  }
+  function pageLoadText() {
+    const nav = { navigate: 'opened', reload: 'refreshed', back_forward: 'back/forward or brought back by the browser', prerender: 'prepared ahead' }[pageLoad.nav] || pageLoad.nav || 'unknown';
+    const s = pageLoad.site, f = pageLoad.fresh;
+    return 'Page load: ' + nav + (pageLoad.restoredAt ? ' · shown again from the browser\'s memory ' + ago(pageLoad.restoredAt) : '') +
+      ' · chat history the page loaded: ' + (s ? s.count + ' messages, from ' + s.from + ', ' + ago(s.at) + (pageLoad.restoredAt > s.at ? ' (BEFORE the page was shown again: nothing reloaded since)' : '') : 'not seen') +
+      ' · same request straight from MiniApps now: ' + (!s ? '—' : !f ? 'checking…' : f.error ? 'failed (' + f.error + ')' : f.count + ' messages' +
+        (f.missing ? ', ' + f.missing + ' of them MISSING from what the page got (the page shows an old copy)' : ', none missing from what the page got'));
+  }
 
   // Messages that arrive over the live connection (history or new replies).
   on('ws', async (d) => {
@@ -9738,6 +9776,7 @@
           (helperWait.readOk ? '' : ', last read failed') + ', answer ' + helperWait.answerChars + ' chars' +
           (helperWait.done ? ', done' : '') +
           ', bot last active ' + (helperWait.lastActivity ? Math.round((Date.now() - helperWait.lastActivity) / 1000) + 's ago' : 'never') : ''),
+      pageLoadText() + '\n' +
       'Storage: ' + (storageFailed ? 'FAILED — ' + storageFailed + '; nothing is saved until you reload' : hasGM ? 'Tampermonkey' : hasGMLegacy ? 'Tampermonkey (old style)' : 'browser') + '\n' +
       'Settings: saved here ' + (settings.settingsAt ? ago(settings.settingsAt) + ' (' + new Date(settings.settingsAt).toLocaleString() + ')' : 'never') +
         ' · this story on GitHub: ' + (!chat ? '—' : (() => { const g = onGitHub(chat); return g.yes ? 'yes' : 'no (' + g.why + ')'; })() + ', changed ' + ago(chat.changedAt) + ', uploaded ' + ago(chat.syncedAt)) + ', last sync ' + ago(sync.at) + (sync.error ? ' (error: ' + sync.error + ')' : '') +

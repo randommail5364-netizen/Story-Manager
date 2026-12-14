@@ -89,3 +89,10 @@ The old Classic/Facts code stays in the file but is hidden and does not run for 
 - Requests-per-update in diagnostics.
 - Counting chapters / reviews / ideas by amount of text instead of number of replies (matters with
   heavy use of *keep going*).
+
+## Shelved idea: playing the MC of an existing webnovel (not to be built until the user asks)
+- The user gives an outline of the novel's plot (arcs and main events in order: their own notes or a pasted wiki summary; never the novel's text) and which character they replace (the MC mark).
+- After each update the keeper marks each outline event: happened ✓, changed ✎, skipped ✗, coming ○ (one small extra check per update).
+- Pinned message gets a "Canon" section near Coming up: the current arc, the next 2–3 events, and what the user has changed so far. Instruction: steer towards the next canon events, adapted to what is different now; consequences follow the user's changes, not the book; far off-script, the outline becomes a loose guide.
+- Canon characters can be set up from the outline; a Canon tab shows the whole outline with each event's mark (tap to mark by hand). Diagnostics: events per mark, current arc, last check.
+- Open questions for the user: how closely to follow (close vs loose); whether long-ignored events are dropped or wait; whether they want help turning a long wiki page into the outline.

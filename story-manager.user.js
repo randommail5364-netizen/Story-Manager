@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.22.1
+// @version      4.22.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -786,7 +786,7 @@
       // from it, and which device is writing — so all of it syncs, not only new replies.
       (chat.stateLog || []).length, ((chat.stateLog || [])[(chat.stateLog || []).length - 1] || {}).seenKey || '', (chat.stateLog || []).map((c) => c.run).filter((x, i, a) => a.indexOf(x) === i).join(','),
       Object.entries(chat.statePortraits || {}).map(([k, p]) => k + ':' + (p.text || '').length), chat.directorIdeas ? chat.directorIdeas.at + ':' + chat.directorIdeas.ideas.length : '',
-      chat.reviewAt || 0, chat.rolesAt == null ? '' : chat.rolesAt, chat.awaitingRebuild ? 1 : 0, chat.writer ? chat.writer.device : '']));
+      chat.reviewAt || 0, chat.rolesAt == null ? '' : chat.rolesAt, chat.memoryMsgHash || '', chat.awaitingRebuild ? 1 : 0, chat.writer ? chat.writer.device : '']));
   }
 
   // Deleting a story's memory: gone from this device, and (through the synced list) from the others
@@ -2770,7 +2770,8 @@
       ' · cast from the first message: ' + (((chat.setupCast || {}).cast || []).length) + ' (' + (((chat.setupCast || {}).cast || []).filter((c) => c.main).map((c) => c.name).join(', ') || 'no main') + ')');
     // Devices and sync.
     L.push('Devices: this one ' + (deviceId || '?') + ' · writing device for this story: ' + (chat.writer ? chat.writer.device + (chat.writer.device === deviceId ? ' (this one)' : '') + ', claimed ' + ago(chat.writer.at) : 'none yet') +
-      ' · this device ' + (isWriter(chat) ? 'updates it' : 'only shows the synced copy') + ' · stories deleted: ' + deletedChats.length);
+      ' · this device ' + (isWriter(chat) ? 'updates it' : 'only shows the synced copy') + ' · stories deleted: ' + deletedChats.length +
+      ' · pinned message: last written ' + ago(chat.memoryMsgAt) + ' by ' + (chat.memoryMsgBy ? chat.memoryMsgBy + (chat.memoryMsgBy === deviceId ? ' (this one)' : '') : '?') + ', ' + (pinnedUpToDate(chat) ? 'up to date' : 'out of date') + ', since this page opened: ' + pinWrites + ' written here, ' + pinSkipped + ' left to the writing device');
     // Rebuild status: the oldest reading in the story, and the badge.
     const vs = chat.log.map((e) => e.v || '');
     const oldest = vs.length ? vs.reduce((a, b) => (cmpVersion(a || '0', b || '0') <= 0 ? a : b)) : '';
@@ -8177,6 +8178,10 @@
   const PINNED_TEXT_LABEL = '(My earlier message from when this note was pinned. It was answered long ago; it is not what happens next.)';
   async function refreshMemoryMessage(chat) {
     if (!settings.memoryMessage || !settings.pinMemory || !chat.pinnedMemoryId || chat.awaitingRebuild) return;
+    // Only the device writing the story edits the chat on MiniApps; another device that only shows
+    // the synced copy leaves the message alone (an edit there reloads the chat on that device, and two
+    // devices on different versions would rewrite it back and forth).
+    if (stateMode(chat) && !isWriter(chat)) { pinSkipped++; return; }
     // One at a time per chat; a change meanwhile is picked up right after.
     if (refreshing[chat.id]) { refreshing[chat.id].again = true; return; }
     refreshing[chat.id] = {};
@@ -8188,6 +8193,7 @@
       if (again) schedulePinned(chat, 1000);
     }
   }
+  let pinSkipped = 0, pinWrites = 0;
   function pinnedUpToDate(chat) {
     const text = memoryMessageText(chat);
     return !text || (chat.memoryMsgHash === hashText(text) && chat.memoryMsgSynced);
@@ -8244,6 +8250,8 @@
       chat.memoryMsgHash = hashText(text);
       chat.memoryMsgSynced = true;
       chat.memoryMsgAt = Date.now();
+      chat.memoryMsgBy = deviceId;
+      pinWrites++;
       chat.memoryMsgChars = text.length;
       // Smaller than everything: say what was kept and what was left out.
       chat.memoryMsgCut = memoryMsgSize === Infinity ? null : Object.assign(describeCut(chat, text), { size: memoryMsgSize, chars: text.length,

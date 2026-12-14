@@ -1087,6 +1087,9 @@ test2('sync: changes that touch only the story state (edits, reviews, portraits,
   const k2 = key(chat);
   chat.writer = { device: 'd2', at: 1 };
   assert.notStrictEqual(key(chat), k2, 'which device is writing syncs');
+  const k3 = key(chat);
+  chat.memoryMsgHash = 'h1';
+  assert.notStrictEqual(key(chat), k3, 'what the pinned message holds syncs (the other device does not write it again)');
 });
 
 test2('spotlight: the quietest marked romantic interests go in the pinned message; mentions and being somewhere do not count', () => {

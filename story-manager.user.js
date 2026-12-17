@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.23.0
+// @version      4.23.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1996,13 +1996,42 @@
   const useStrict = () => strictLevel > 0 && settings.provider === 'openai' && /(^|\/\/)api\.deepseek\.com/i.test(settings.baseUrl || '');
 
   // The keeper's answer: the JSON object in it (some models wrap it in text or ``` fences).
+  // The complete JSON objects in a text, in order (braces inside strings are skipped). DeepSeek
+  // sometimes sends its answer object and then more: a second object with the rest of the answer,
+  // or stray characters (e.g. an extra "}"). Each object is read on its own.
+  function jsonObjects(t) {
+    const out = [];
+    let depth = 0, start = -1, inStr = false, esc = false;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') { if (depth) inStr = true; continue; }
+      if (ch === '{') { if (!depth) start = i; depth++; }
+      else if (ch === '}' && depth) { depth--; if (!depth) out.push([start, i + 1]); }
+    }
+    return out;
+  }
   function parseStateAnswer(out) {
     const t = String(out || '');
     const a = t.indexOf('{'), b = t.lastIndexOf('}');
     if (a < 0 || b <= a) throw new Error('the keeper gave no JSON');
-    const j = JSON.parse(t.slice(a, b + 1));
-    const notes = Array.isArray(j.notes) ? j.notes : Array.isArray(j.summaries) ? j.summaries : [];
-    return { notes, changes: Array.isArray(j.changes) ? j.changes : [] };
+    let objs;
+    try { objs = [JSON.parse(t.slice(a, b + 1))]; } catch (e) {
+      // Not one object: every complete object in it; the answer's parts (notes, changes) are put together.
+      objs = [];
+      for (const [x, y] of jsonObjects(t)) { try { objs.push(JSON.parse(t.slice(x, y))); } catch (e2) { /* a broken piece */ } }
+      objs = objs.filter((j) => j && (Array.isArray(j.notes) || Array.isArray(j.summaries) || Array.isArray(j.changes)));
+      if (!objs.length) throw e;
+      const used = jsonObjects(t).reduce((n, [x, y]) => n + (y - x), 0);
+      parseStateAnswer.quirks = (parseStateAnswer.quirks || 0) + 1;
+      parseStateAnswer.last = objs.length + ' answer object' + (objs.length === 1 ? '' : 's') + ', ' + (t.trim().length - used) + ' stray characters (' + String(e.message || e).slice(0, 80) + ')';
+    }
+    const notes = [], changes = [];
+    for (const j of objs) {
+      notes.push(...(Array.isArray(j.notes) ? j.notes : Array.isArray(j.summaries) ? j.summaries : []));
+      changes.push(...(Array.isArray(j.changes) ? j.changes : []));
+    }
+    return { notes, changes };
   }
 
   // Groups the replies to read into requests: in order, within STATE_CHUNK_CHARS and STATE_REPLIES.
@@ -2079,6 +2108,8 @@
         break;
       } catch (e) { err = String(e.message || e).slice(0, 120); }
     }
+    // Still unreadable: with several replies, they are asked again in smaller parts (as a cut-off answer is).
+    if (!ans && items.length > 1) throw Object.assign(new Error('the keeper\'s answer could not be read (' + err + ')'), { cutOff: true });
     if (!ans) throw new Error('the keeper\'s answer could not be read (' + err + ')');
     const byAt = new Map(items.map((it) => [it.at, it]));
     const run = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
@@ -2768,7 +2799,7 @@
     const why = {};
     for (const x of ref) why[x.why] = (why[x.why] || 0) + 1;
     L.push('Refused (newest ' + ref.length + '): ' + (Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([w, n]) => n + '× ' + w).join(' · ') || 'none') +
-      ' · answers cut off and split so far: ' + (chat.cutOffs || 0));
+      ' · answers cut off and split so far: ' + (chat.cutOffs || 0) + ' · answers with extra text after the JSON read anyway (this page): ' + (parseStateAnswer.quirks || 0) + (parseStateAnswer.last ? ' (last: ' + parseStateAnswer.last + ')' : ''));
     // The clock, the scene, the schedule.
     const open = Object.values(s.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status));
     const ds = open.map((t) => dueStatus(s, t)).filter(Boolean);

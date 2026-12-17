@@ -603,6 +603,12 @@ test2('chapters are written from the replies themselves, five at a time, in the 
 test2('the keeper answers with one-line notes (older answers with summaries still work)', () => {
   assert.deepStrictEqual(P.parseStateAnswer('{"notes":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
   assert.deepStrictEqual(P.parseStateAnswer('{"summaries":[{"reply":3,"text":"x"}],"changes":[]}').notes, [{ reply: 3, text: 'x' }]);
+  // DeepSeek sometimes sends more after its answer: a second object (put together) or stray characters (ignored).
+  let two = P.parseStateAnswer('{"notes":[{"reply":3,"text":"a {brace} \\"q\\""}],"changes":[{"op":"x"}]}{"notes":[],"changes":[{"op":"y"}]}');
+  assert.deepStrictEqual(two.changes.map((c) => c.op), ['x', 'y']);
+  assert.strictEqual(two.notes[0].text, 'a {brace} "q"');
+  assert.deepStrictEqual(P.parseStateAnswer('{"notes":[],"changes":[{"op":"x"}]}}').changes, [{ op: 'x' }]);
+  assert.throws(() => P.parseStateAnswer('{"notes": [ broken }'));
 });
 
 test2('the strict forms: every field required and nothing extra (single form, and every per-kind form); merged field names land in the right place', () => {

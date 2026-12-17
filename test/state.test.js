@@ -1133,6 +1133,19 @@ test2('On GitHub: yes only when this story, fully read, is uploaded; otherwise n
   env.settings.githubToken = ''; assert.strictEqual(f(chat).why, 'sync is off');
 });
 
+test2('the keeper does not rename someone to a name they already go by (a title or role); you can', () => {
+  const st = P.emptyState();
+  const base = { type: 'event', certainty: 'explicit', at: 1 };
+  let r = P.applyChanges(st, [Object.assign({ op: 'addChar', id: 'mi', name: 'Mi', aliases: ['Senior Attendant'] }, base)], { maxAt: 2 });
+  r = P.applyChanges(r.state, [Object.assign({ op: 'rename', char: 'mi', name: 'senior attendant' }, base, { at: 2 })], { maxAt: 2 });
+  assert.strictEqual(r.state.chars.mi.name, 'Mi');
+  assert(/already one of their other names/.test(r.rejected[0][1]));
+  r = P.applyChanges(r.state, [Object.assign({ op: 'rename', char: 'mi', name: 'Mi Vale' }, base, { at: 2 })], { maxAt: 2 });
+  assert.strictEqual(r.state.chars.mi.name, 'Mi Vale', 'a real new name is taken');
+  r = P.applyChanges(r.state, [Object.assign({ op: 'rename', char: 'mi', name: 'Senior Attendant', by: 'user' }, base, { at: 2 })], { maxAt: 2 });
+  assert.strictEqual(r.state.chars.mi.name, 'Senior Attendant', 'your own rename always works');
+});
+
 (async () => {
   for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
   console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');

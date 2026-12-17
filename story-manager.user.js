@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.23.1
+// @version      4.23.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -1200,7 +1200,11 @@
         return type === 'event' || type === 'belief' ? '' : 'not a real character';
       case 'alias': case 'rename':
         if (!ch(c.char)) return 'no such character';
-        return c.name && String(c.name).trim() ? guarded(ch(c.char).nameBy) : 'no name';
+        if (!(c.name && String(c.name).trim())) return 'no name';
+        // A name they already go by does not become their main name (a title or role the story uses
+        // for them is an alias; renaming is for a real name coming out).
+        if (c.op === 'rename' && by !== 'user' && ch(c.char).aliases.some((a) => normText(a) === normText(c.name))) return 'already one of their other names (an alias, not a new name)';
+        return guarded(ch(c.char).nameBy);
       case 'set': case 'note': case 'drop': {
         const x = ch(c.char);
         if (!x) return 'no such character';
@@ -1822,6 +1826,7 @@
       '- {"op":"set","char":"mira","field":"basics|appearance|backstory|where|doing|feeling|wants","text":"..."}  replaces the value. "where/doing/feeling/wants" are how they are NOW (feeling with its cause).',
       '- {"op":"note","char":"mira","field":"personality|values|motivations|fears|conflicts|style|patterns|skills|likes|dislikes|boundaries|development","text":"..."}  adds to a list. If the state already has it, repeat it by its item id instead: {"op":"note","char":"mira","field":"personality","item":"short-tempered"} — a trait only counts once two different replies show it.',
       '- {"op":"drop","char":"mira","field":"likes","item":"<item id>"}  something that is no longer true.',
+      '- {"op":"alias","char":"mira","name":"the healer"}  another name, nickname, title or role the story calls them by. {"op":"rename","char":"mira","name":"Mira Vale"}  ONLY when their real name comes out or they truly change it — never to a title, role or description (those are aliases).',
       '- {"op":"view","from":"mira","to":"ren","part":"feelings|trust|thinks|intends","text":"..."}  how ONE character sees another (each side separately; they can differ).',
       '- {"op":"bond","a":"mira","b":"ren","part":"history|stands","text":"..."}  history: a key moment between them; stands: where things stand between them now.',
       '- {"op":"addGroup","id":"band","name":"The Band","members":["mira","ren"]}, {"op":"group","group":"band","part":"dynamic|roles|agreements|tensions|plans","text":"..."}, {"op":"join"|"leave","group":"band","char":"ren"}',

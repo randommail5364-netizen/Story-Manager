@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.24.3
+// @version      4.24.4
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -3574,8 +3574,28 @@
   // While bots are being compared, every keeper request goes to the bot under
   // test (in its own helper chat), and its raw answer is kept for the report.
   const compare = { slug: null, slot: 0, raw: null, running: false };
+  // The memory keeper's account has run out of money or credits (e.g. DeepSeek's "HTTP 402:
+  // Insufficient Balance"): said plainly at the top of the panel until a keeper request works again.
+  let keeperOut = null;
+  const OUT_OF_CREDIT_RE = /HTTP 402\b|insufficient[ _](balance|quota|credit|funds)|out of credits|credit balance is too low|billing/i;
+  function keeperOutText() {
+    const ds = /deepseek/i.test(settings.baseUrl || '') || /deepseek/i.test(settings.model || '');
+    return '⚠ Your ' + (ds ? 'DeepSeek' : 'memory keeper\'s') + ' balance is empty' + (ds ? ': top up at platform.deepseek.com' : ': top up that account') +
+      '. Nothing is lost: the story goes on, and every waiting reply is read once it works again (or tap Update now after topping up).';
+  }
   async function callLLM(system, user, slot = 0, opts = {}) {
-    const out = compare.slug ? await callMiniApps(system + '\n\n' + user, compare.slot) : await callLLMWith(system, user, slot, opts);
+    let out;
+    try { out = compare.slug ? await callMiniApps(system + '\n\n' + user, compare.slot) : await callLLMWith(system, user, slot, opts); }
+    catch (e) {
+      if (OUT_OF_CREDIT_RE.test(String(e && e.message || e))) {
+        const was = keeperOut;
+        keeperOut = { at: Date.now(), since: was ? was.since : Date.now(), error: String(e.message || e).slice(0, 160) };
+        if (!was) { try { renderPanel(true); } catch (x) { /* the panel is not set up yet */ } }
+        throw Object.assign(new Error(keeperOutText().replace(/^⚠ /, '')), { stopped: e.stopped });
+      }
+      throw e;
+    }
+    if (keeperOut) { keeperOut = null; try { renderPanel(true); } catch (x) { /* the panel is not set up yet */ } }
     if (compare.raw) compare.raw.push(String(out || ''));
     return out;
   }
@@ -9004,7 +9024,7 @@
     // and background checks redraw it often).
     const keyOf = (d) => { const sm = d.querySelector(':scope > summary'); return sm ? sm.textContent.split(' · ')[0].replace(/^★ /, '') : ''; };
     const opened = new Set([...ui.body.querySelectorAll('details[open]')].map(keyOf).filter(Boolean));
-    ui.body.replaceChildren(tab === 'memory' ? memoryView() : settingsView());
+    ui.body.replaceChildren(...(keeperOut ? [el('div', { class: 'error', style: 'margin-bottom:8px' }, keeperOutText())] : []), tab === 'memory' ? memoryView() : settingsView());
     panelDirty = false;
     if (opened.size) for (const d of ui.body.querySelectorAll('details')) if (opened.has(keyOf(d))) d.open = true;
   }
@@ -10242,7 +10262,8 @@
         (chat ? ' · messages seen: ' + (seenMsgs[currentId] ? seenMsgs[currentId].size : 0) + ' · AI replies: ' + (chat.knownReplies || '?') + ' · summarised: ' + chat.log.filter((e) => !e.inherited).length + ' · waiting: ' + waitingReplies(chat) +
           ' · whole chat last compared: ' + (chat.fullCheckAt ? ago(chat.fullCheckAt) : 'never') : ''),
       'Learned message address: ' + (learned ? shortUrl(learned.template.split('{id}').join('00000000-0000-0000-0000-000000000000')) : 'none yet'),
-      'Memory keeper: ' + settings.provider + (settings.provider === 'miniapps' ? ' (' + settings.miniappsSlug + ')' : ''),
+      'Memory keeper: ' + settings.provider + (settings.provider === 'miniapps' ? ' (' + settings.miniappsSlug + ')' : '') +
+        (keeperOut ? ' · OUT OF CREDIT since ' + ago(keeperOut.since) + ', last refused ' + ago(keeperOut.at) + ' (' + keeperOut.error + ')' : ' · credit: no refusals on this page'),
       'Helper chat: ' + (helperChats.some(Boolean) ? helperChats.map((h, i) => (h ? (i ? 'slot ' + i + ' ' : '') + h.id.slice(0, 8) + ', ' + h.uses + ' requests' : '')).filter(Boolean).join(' · ') : 'none yet') +
         (helperWait ? ' · last wait: ' + Math.round((Date.now() - helperWait.started) / 1000) + 's ago started, messages ' + (helperWait.roles || '-') +
           ', request ' + (helperWait.requestFound ? 'found' : 'not found') + ', new answers ' + helperWait.newAnswers +

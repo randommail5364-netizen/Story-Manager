@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.24.2
+// @version      4.24.3
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2404,7 +2404,7 @@
     const ref = refOf(chat);
     const order = { characters: 0, background: 0, both: 0, rules: 1, storyline: 2 };
     const list = files.filter((f) => REF_TYPES[f.type]).sort((a, b) => order[a.type] - order[b.type] || a.name.localeCompare(b.name, undefined, { numeric: true }));
-    for (const f of list) {
+    for (const [doc, f] of list.entries()) {
       let rec = ref.files.find((x) => x.name === f.name && x.type === f.type);
       const parts = refChunks(importText(f.name, f.text));
       if (!rec) { rec = { name: f.name, type: f.type, mine: !!f.mine, parts: parts.length, done: 0, chars: f.text.length, at: Date.now() }; ref.files.push(rec); }
@@ -2412,7 +2412,7 @@
       const src = f.mine ? 'plan' : 'canon';
       for (let i = rec.done; i < parts.length; i++) {
         const part = parts[i];
-        onStep(f.name + ' (part ' + (i + 1) + ' of ' + parts.length + ')');
+        onStep({ doc: doc + 1, docs: list.length, name: f.name, part: i + 1, parts: parts.length });
         if (f.type === 'storyline') {
           const last = ref.arcs.filter((x) => x.file === f.name).pop();
           const user = 'THE OUTLINE SO FAR: ' + (ref.arcs.filter((x) => x.file === f.name).map((x) => x.title).join(' · ') || 'empty') + (last ? '\nTHE LAST ARC: ' + last.title + ' — ' + last.summary : '') +
@@ -9061,20 +9061,45 @@
     };
     pick.click();
   }
+  // A bar that stays on screen while reference files are read: which document and part, when that
+  // part was started, and a running clock (so it is plain that it is still working).
+  function referenceProgress() {
+    const text = el('div', {});
+    const clock = el('div', { class: 'hint' });
+    const bar = el('div', { style: 'position:fixed;left:10px;right:10px;bottom:10px;max-width:560px;margin:0 auto;z-index:2147483647;background:#20202b;color:#ececf1;border:1px solid #5b4bdb;border-radius:10px;padding:10px 12px;box-shadow:0 4px 14px rgba(0,0,0,.4)' },
+      el('b', {}, '📚 Reading the reference files — keep this page open'), text, clock);
+    root.append(bar);
+    const t0 = Date.now();
+    let partAt = t0;
+    const mmss = (ms) => { const sec = Math.floor(ms / 1000); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); };
+    const tick = () => { clock.textContent = 'This part: ' + mmss(Date.now() - partAt) + ' · all together: ' + mmss(Date.now() - t0); };
+    const timer = setInterval(tick, 1000);
+    return {
+      step(x) {
+        partAt = Date.now();
+        text.textContent = 'Document ' + x.doc + ' of ' + x.docs + ': ' + x.name + ' — part ' + x.part + ' of ' + x.parts + ' — started at ' + new Date(partAt).toLocaleTimeString();
+        tick();
+      },
+      say(t) { text.textContent = t; tick(); },
+      done() { clearInterval(timer); bar.remove(); },
+    };
+  }
   async function runReferenceImport(target, list, opening) {
     const t0 = Date.now();
+    const prog = referenceProgress();
     if (target.chat) {
       const chat = target.chat;
       if (busy[chat.id]) { toast('The story is being updated right now — try again in a moment', true); return; }
       busy[chat.id] = true; stopRequested[chat.id] = false; keepAwake(true); setStatus();
       try {
-        await importReference(chat, list, (step) => { toast('Reading ' + step + '…'); });
+        await importReference(chat, list, (x) => prog.step(x));
         logJob(chat, { kind: 'update', label: 'Read the reference files (' + list.map((f) => f.name).join(', ') + ')', ok: true, ms: Date.now() - t0 });
         toast('Reference files read. See the 📚 Reference tab.');
       } catch (e) {
         logJob(chat, { kind: 'update', label: 'Reading the reference files', ok: false, ms: Date.now() - t0, error: String(e.message || e).slice(0, 200) });
         toast(e.stopped ? 'Stopped. What was read is kept; add the same files again to go on.' : 'Could not read the reference files: ' + (e.message || e) + ' — what was read is kept; add the same files again to go on.', !e.stopped);
       } finally {
+        prog.done();
         busy[chat.id] = false; if (!anyBusy()) keepAwake(false); setStatus();
         await saveChat(chat);
         renderPanel(true);
@@ -9086,13 +9111,17 @@
     const id = 'import-' + uuid4();
     const imp = Object.assign(newChat(id), { format: 'state', enabled: true, setupCast: { text: '', cast: [], imported: true } });
     chats[id] = imp;
+    keepAwake(true);
     try {
-      await importReference(imp, list, (step) => { toast('Reading ' + step + '…'); });
+      await importReference(imp, list, (x) => prog.step(x));
+      prog.say('All read — starting the new chat…');
       const newId = await continueInNewChat(imp, Object.assign({ opening }, typeof target.bot === 'string' ? { botChatId: target.bot } : { tool: target.bot }));
       location.href = target.pathOf(newId);
     } catch (e) {
       toast(e.stopped ? 'Stopped.' : 'Could not start the story: ' + (e.message || e), !e.stopped);
     } finally {
+      prog.done();
+      if (!anyBusy()) keepAwake(false);
       delete chats[id];
     }
   }

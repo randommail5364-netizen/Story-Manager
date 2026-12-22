@@ -1190,6 +1190,13 @@ test2('reference files: background is what is true at the start, rules are yours
   assert.strictEqual(n, 2);
   assert.strictEqual(ref.events[ids[0]].status, 'happened');
   assert(!/Coronation/.test(stub.asked[stub.asked.length - 1]), 'events far ahead are not checked');
+  // A check that failed (e.g. no credit) is made up for: the next one covers every reply since the last that went through.
+  chat.log.push({ id: 'x2', at: 2, text: 'They flee by river' }, { id: 'x3', at: 3, text: 'Quiet morning' });
+  stub.answers.push(JSON.stringify({ updates: [] }));
+  await P.checkReference(chat, [{ id: 'x3', at: 3 }], { accepted: [] });
+  assert(/R2: They flee by river/.test(stub.asked[stub.asked.length - 1]) && /R3: Quiet morning/.test(stub.asked[stub.asked.length - 1]));
+  assert(!/R1:/.test(stub.asked[stub.asked.length - 1]), 'replies already checked are not sent again');
+  chat.log = chat.log.slice(0, 1);
   P.setRefStatus(chat, ids[1], 'skipped');
   // A rewind takes back the marks from replies that are gone; yours stay.
   P.refRewind(chat, 1);

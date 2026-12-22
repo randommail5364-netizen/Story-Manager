@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.24.4
+// @version      4.24.5
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2420,11 +2420,13 @@
           const ans = await askJSON(refStorylineSystem(), user);
           (Array.isArray(ans.arcs) ? ans.arcs : []).forEach((a, k) => addRefArc(ref, a, src, f.name, k === 0 && a.continues === true));
         } else {
-          if (f.type !== 'rules') {
+          if (f.type !== 'rules' && !((rec.factsDone || 0) > i)) {
             const items = [{ id: 'ref-' + rec.at + '-' + i, at: 0, text: part }];
             const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nBACKGROUND DOCUMENT (R0):\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.';
             const got = await askChanges(chat, stateSystem() + REF_BACKGROUND_NOTE, user, items, 0, { allow: REF_BACKGROUND_OPS, runPrefix: 'ref' });
             rec.facts = (rec.facts || 0) + got.r.accepted.length;
+            rec.factsDone = i + 1; // (a stop after this goes on with the second step, not the facts again)
+            if (!chat.id.startsWith('import-')) await saveChat(chat);
           }
           const ans = await askJSON(refBackgroundSystem(f.type === 'both' || f.type === 'rules'), 'THE DOCUMENT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.');
           const rules = !(f.type === 'both' || f.type === 'rules') ? [] : (Array.isArray(ans.rules) ? ans.rules : []).map((x) => String(typeof x === 'string' ? x : (x && x.text) || '').trim()).filter(Boolean);
@@ -2513,8 +2515,12 @@
   async function checkReference(chat, items, r) {
     if (!hasRef(chat)) return null;
     const ref = chat.reference;
-    const first = items[0].at, last = items[items.length - 1].at;
-    const notes = items.map((it) => { const e = chat.log.find((x) => x.id === it.id); return 'R' + it.at + ': ' + (e ? e.text : ''); });
+    const last = items[items.length - 1].at;
+    // Every reply since the last check that went through (a check that failed, e.g. for want of
+    // credit, is made up for here), not only the ones just read.
+    const since = Math.min(items[0].at, (ref.checkedAt || 0) + 1);
+    const first = since;
+    const notes = chat.log.filter((e) => e.at >= since && e.at <= last).map((e) => 'R' + e.at + ': ' + e.text);
     const happened = (r ? r.accepted : []).filter((c) => /^(moment|addThread|step|status|addSecret|knows|newScene|time)$/.test(c.op)).map((c) => '- ' + c.op + ': ' + (c.text || c.how || c.name || c.status || '')).filter((x) => x.length > 10);
     const text = notes.join('\n') + '\n' + happened.join('\n');
     const pick = refRelevant(ref, text);

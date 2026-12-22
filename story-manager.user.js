@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.24.1
+// @version      4.24.2
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -3735,7 +3735,9 @@
   function botPageSlug() {
     if (UUID_RE.test(location.href)) return null;
     const parts = location.pathname.split('/').filter(Boolean);
-    return parts.length === 1 && !NOT_BOT_PAGES.test(parts[0]) && /^[\w.-]{2,100}$/.test(parts[0]) ? parts[0] : null;
+    // The bot's page, or its new-chat page (the bot's name, then e.g. "c" or "new", and no chat yet).
+    const ok = parts.length === 1 || (parts.length === 2 && /^(c|chat|chats|new)$/i.test(parts[1]));
+    return ok && !NOT_BOT_PAGES.test(parts[0]) && /^[\w.-]{2,100}$/.test(parts[0]) ? parts[0] : null;
   }
 
   async function callMiniAppsOnce(prompt, slot) {
@@ -8772,6 +8774,9 @@
     lastHref = location.href;
     const m = location.href.match(UUID_RE);
     if (m) synced.then(() => setCurrent(m[0].toLowerCase()));
+    // A page without a chat (e.g. MiniApps' new-chat page): the panel must not go on showing the
+    // last chat as if it were this one.
+    else { try { renderPanel(true); setStatus(); } catch (e) { /* the panel is not set up yet */ } }
   }, 1000);
 
   // ---------------------------------------------------------------------------
@@ -9023,6 +9028,7 @@
   // Choosing reference files and what each one is, then reading them. target: an existing chat
   // (its memory gets them) or { bot, pathOf } for a new story with them.
   function pickReference(target) {
+    if (target.chat && !location.href.toLowerCase().includes(target.chat.id)) { toast('This story\'s chat is not the one open. Open its chat first, or start a new story from the bot\'s page.', true); return; }
     const pick = el('input', { type: 'file', accept: '.txt,.md,text/plain,text/markdown', multiple: true });
     pick.onchange = async () => {
       const files = [...(pick.files || [])].filter((f) => /\.(txt|md)$/i.test(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -9389,6 +9395,7 @@
     const sortCount = chat.__sortCount.n;
     return el('div', {},
       el('div', { class: 'status' },
+        !location.href.toLowerCase().includes(chat.id) ? el('div', { class: 'error' }, '⚠ This chat is not open: you are seeing the last story you opened. Open a chat (or send your first message in a new one) to see its own memory.') : null,
         el('div', {}, el('b', {}, chat.title || 'Chat'), ' · ', chat.id.slice(0, 8)),
         (() => { const g = onGitHub(chat); return el('div', {}, 'On GitHub: ', el('b', {}, g.yes ? '✓ Yes' : '✗ No'), g.yes ? '' : ' (' + g.why + ')'); })(),
         versionLine(chat),

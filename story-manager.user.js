@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.24.0
+// @version      4.24.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2305,7 +2305,15 @@
   // reference storyline becomes an outline of events that are only planning material until the
   // story itself makes them happen.
   // ---------------------------------------------------------------------------
-  const REF_TYPES = { background: 'Background', rules: 'Rules', both: 'Background & rules', storyline: 'Reference storyline' };
+  const REF_TYPES = { characters: 'Characters', background: 'World & background', rules: 'Rules', both: 'Background & rules', storyline: 'Reference storyline' };
+  // What each type is for (shown under each file's choice when importing).
+  const REF_TYPE_HELP = {
+    characters: 'Character sheets or a character bible: who they are, looks, personality, backstory, skills, relationships. Only what is true when the story begins goes into the memory; anything that happens to them later becomes a possible future event.',
+    background: 'World lore and setting: places, history, factions, how the world works. Only what is true when the story begins goes into the memory; later developments become possible future events.',
+    rules: 'What the story must keep to: changes from the original (your AU), storytelling rules, how magic or abilities work. They become your Rules, which the manager never changes.',
+    both: 'A document with background AND rules mixed (e.g. your fanfiction notes): the keeper sorts each part into characters/world facts or rules.',
+    storyline: 'Events that may happen later: the original story you are following, or your planned plot. Kept as an outline that is never counted as happened until your story makes it happen.',
+  };
   const REF_STATUS = { coming: '○ coming', progress: '◐ in progress', happened: '✓ happened', changed: '✎ happened differently', deferred: '⏸ deferred', skipped: '✗ won\'t happen' };
   const REF_OPEN = new Set(['coming', 'progress', 'deferred']);
   const REF_STEER = { aware: 'Awareness only', adaptive: 'Adaptive steering', strong: 'Strong adherence' };
@@ -2394,7 +2402,7 @@
   // files: [{ name, text, type, mine }]. Each part done is remembered, so a stopped import goes on.
   async function importReference(chat, files, onStep = () => {}) {
     const ref = refOf(chat);
-    const order = { background: 0, both: 0, rules: 1, storyline: 2 };
+    const order = { characters: 0, background: 0, both: 0, rules: 1, storyline: 2 };
     const list = files.filter((f) => REF_TYPES[f.type]).sort((a, b) => order[a.type] - order[b.type] || a.name.localeCompare(b.name, undefined, { numeric: true }));
     for (const f of list) {
       let rec = ref.files.find((x) => x.name === f.name && x.type === f.type);
@@ -2418,8 +2426,8 @@
             const got = await askChanges(chat, stateSystem() + REF_BACKGROUND_NOTE, user, items, 0, { allow: REF_BACKGROUND_OPS, runPrefix: 'ref' });
             rec.facts = (rec.facts || 0) + got.r.accepted.length;
           }
-          const ans = await askJSON(refBackgroundSystem(f.type !== 'background'), 'THE DOCUMENT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.');
-          const rules = f.type === 'background' ? [] : (Array.isArray(ans.rules) ? ans.rules : []).map((x) => String(typeof x === 'string' ? x : (x && x.text) || '').trim()).filter(Boolean);
+          const ans = await askJSON(refBackgroundSystem(f.type === 'both' || f.type === 'rules'), 'THE DOCUMENT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.');
+          const rules = !(f.type === 'both' || f.type === 'rules') ? [] : (Array.isArray(ans.rules) ? ans.rules : []).map((x) => String(typeof x === 'string' ? x : (x && x.text) || '').trim()).filter(Boolean);
           if (rules.length) {
             const r = applyChanges(chat.state, rules.map((text) => ({ op: 'rule', text, at: 0, by: 'user', type: 'event', certainty: 'explicit' })), { maxAt: 0, run: 'ref-rules', v: SM_VERSION });
             if (!r.failed) { chat.state = r.state; chat.stateLog = (chat.stateLog || []).concat(r.log); rec.rules = (rec.rules || 0) + r.accepted.length; }
@@ -9022,15 +9030,16 @@
       const rows = files.map((f) => {
         const type = el('select', {}, ...Object.entries(REF_TYPES).map(([k, v]) => el('option', { value: k }, v)));
         const mine = el('input', { type: 'checkbox' });
-        type.onchange = () => { mine.checked = type.value === 'rules' || type.value === 'both'; };
-        return { f, type, mine, node: el('div', { class: 'entrybox' }, el('b', {}, f.name + ' (' + Math.round(f.size / 1000) + 'k)'), type,
+        const help = el('div', { class: 'hint' }, REF_TYPE_HELP[type.value]);
+        type.onchange = () => { mine.checked = type.value === 'rules' || type.value === 'both'; help.textContent = REF_TYPE_HELP[type.value]; };
+        return { f, type, mine, node: el('div', { class: 'entrybox' }, el('b', {}, f.name + ' (' + Math.round(f.size / 1000) + 'k)'), type, help,
           el('label', {}, mine, ' Written by me (my own plans, my AU) — comes before the original')) };
       });
       const opening = target.chat ? null : el('textarea', { rows: 4, placeholder: 'Your first message: how the story begins' });
       const close = () => overlay.remove();
       const overlay = el('div', { class: 'panel', style: 'display:block;overflow:auto;padding:14px;z-index:2147483647' },
         el('h1', {}, '📚 Reference files'),
-        el('div', { class: 'hint' }, 'Background: characters, world, history — only what is true when the story begins goes into the memory; later developments become possible future events. Rules: alternate-universe changes, constraints, how things work. Background & rules: both (sorted by the keeper). Reference storyline: events that may happen later (an original story, your plans) — an outline, never counted as happened until your story makes it happen.'),
+        el('div', { class: 'hint' }, 'Choose what each file is. The description under each choice says what happens to it. Tick "Written by me" for your own creations: what they say happens later counts as your plans, which come before an original story.'),
         ...rows.map((r) => r.node),
         opening ? el('label', {}, 'How the story begins') : null, opening,
         el('div', { class: 'btns' },

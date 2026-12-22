@@ -438,15 +438,17 @@ test('naming a new trait (its ID and text) adds it', () => {
 // ---- Phase 2: reading replies into the state (with a fake keeper), rewinds, the pinned message ----
 const pipeSrc = src.slice(src.indexOf('// </state-core>'), src.indexOf('  // ---------------------------------------------------------------------------\n  // Memory injection'));
 const pipe = new Function('stub', core + `
+  const { importText, splitStory } = stub;
   const { MEM_BLOCK_RE, MEM_START, MEM_END, settings, chapterSize, chaptersText, logJob, checkStop, replyRange, saveChat, renderPanel, cleanChapterText, cleanOutput, updateSystem } = stub;
   const busy = {};
   const makeChapter = (...a) => stub.makeChapter(...a);
   const SM_VERSION = '9.9.9';
   const FULL_CHAPTERS = 8;
   const callLLM = (...a) => stub.callLLM(...a);
-  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stateEstimate, rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges, spotlight };');
+  ` + pipeSrc.replace('// </state-core>', '') + '\nreturn { stateEstimate, rebuildDue, REBUILD_FROM, stallSigns, paceDue, suggestRoles, castByLastScene, lastScene, centralChar, directorSignals, writeDirectorIdeas, lastSeen, reviewState, writeStatePortraits, stateMainChars, stateSizes, REVIEW_EVERY, strictTool, fromStrict, writeStateChapters, toStateChat, readIntoState, stateView, parseStateAnswer, stateChunks, storyReplies, rewindToReply, statePinned, buildStatePlan, emptyState, applyChanges, spotlight, importReference, refPinned, checkReference, refRewind, refReset, setRefStatus, refPosition, refRelevant };');
 const stub = {
   MEM_BLOCK_RE: /\[\[STORY-MEMORY\]\][\s\S]*?\[\[\/STORY-MEMORY\]\]\s*/g, MEM_START: '[[STORY-MEMORY]]', MEM_END: '[[/STORY-MEMORY]]',
+  importText: (n, t) => t, splitStory: (t) => t.split('\n\n=====\n\n'),
   settings: {}, chapterSize: () => 5, chaptersText: () => '', logJob: (chat, j) => (chat.jobs = [j].concat(chat.jobs || [])), checkStop: () => {},
   cleanChapterText: (x) => x, cleanOutput: (x) => x, updateSystem: () => 'system',
   replyRange: () => 'replies', saveChat: async () => {}, renderPanel: () => {}, chaptersMade: [],
@@ -1144,6 +1146,65 @@ test2('the keeper does not rename someone to a name they already go by (a title 
   assert.strictEqual(r.state.chars.mi.name, 'Mi Vale', 'a real new name is taken');
   r = P.applyChanges(r.state, [Object.assign({ op: 'rename', char: 'mi', name: 'Senior Attendant', by: 'user' }, base, { at: 2 })], { maxAt: 2 });
   assert.strictEqual(r.state.chars.mi.name, 'Senior Attendant', 'your own rename always works');
+});
+
+test2('reference files: background is what is true at the start, rules are yours, storylines are an outline that never counts as happened', async () => {
+  const chat = newStory();
+  chat.id = 'c1';
+  // Background (and rules): the facts at the start, then the rules and the later developments.
+  stub.answers.push(JSON.stringify({ notes: [{ reply: 0, text: 'cast notes' }], changes: [
+    { op: 'addChar', id: 'ana', name: 'Ana', at: 0 }, { op: 'set', char: 'ana', field: 'backstory', text: 'grew up in the north', at: 0 },
+    { op: 'moment', who: ['ana'], text: 'not allowed from background', at: 0 }, { op: 'addThread', id: 't', owners: ['ana'], kind: 'goal', text: 'nope', at: 0 }] }));
+  stub.answers.push(JSON.stringify({ rules: ['Magic needs a spoken name'], future: [{ title: 'Ana becomes captain', text: 'Later Ana is made captain of the guard after the siege.', who: ['Ana'] }] }));
+  // A storyline of two parts: two arcs, the second carried on.
+  stub.answers.push(JSON.stringify({ arcs: [{ title: 'The Siege', summary: 'The city is besieged.', continues: false, events: [
+    { title: 'Walls fall', text: 'The east wall falls at night; Ana holds the gate while the refugees escape through the tunnels.', who: ['Ana'], why: 'to save the refugees', then: 'the city is lost' },
+    { title: 'Escape', text: 'The survivors flee by river.', who: ['Ana', 'Bo'] }] }] }));
+  stub.answers.push(JSON.stringify({ arcs: [{ title: 'The Siege', summary: 'It ends.', continues: true, events: [{ title: 'Aftermath', text: 'They count the dead.' }] }, { title: 'Exile', summary: 'Life in the south.', continues: false, events: [{ title: 'New home', text: 'They settle in the south.' }] }] }));
+  stub.answers.push(JSON.stringify({ arcs: [{ title: 'Far Future', summary: 'Much later.', events: [{ title: 'Coronation', text: 'A queen is crowned.' }] }] }));
+  await P.importReference(chat, [
+    { name: 'bible.md', type: 'both', mine: true, text: 'Ana is a guard.' },
+    { name: 'story.md', type: 'storyline', mine: false, text: ['part one', 'part two', 'part three'].map((x) => x + ' ' + 'word '.repeat(1600)).join('\n\n=====\n\n') }]);
+  // Background: only the allowed kinds, all at the start; no moments or threads.
+  assert.strictEqual(chat.state.chars.ana.fields.backstory[0].text, 'grew up in the north');
+  assert.strictEqual(chat.state.moments.length, 0);
+  assert.strictEqual(Object.keys(chat.state.threads).length, 0);
+  assert(chat.stateLog.every((c) => c.at === 0 && /^ref/.test(c.run)), 'background changes are at the start and marked as reference');
+  assert.deepStrictEqual(chat.state.rules.map((r) => r.text), ['Magic needs a spoken name']);
+  const ref = chat.reference;
+  assert.deepStrictEqual(ref.arcs.map((a) => a.title), ['Your plans (bible)', 'The Siege', 'Exile', 'Far Future']);
+  assert.strictEqual(ref.arcs[1].events.length, 3, 'a carried-on arc keeps adding to the same arc');
+  assert(Object.values(ref.events).every((e) => e.status === 'coming'), 'nothing in a reference counts as happened');
+  assert.strictEqual(ref.events[ref.arcs[0].events[0]].src, 'plan');
+  assert(ref.files.every((f) => f.done === f.parts));
+  // The pinned section: current and next arc in full, later ones previewed, your plans apart and first in priority.
+  let t = P.statePinned(chat);
+  assert(/## Ahead in the reference storyline[\s\S]*Now — The Siege[\s\S]*Ana holds the gate[\s\S]*Why: to save the refugees[\s\S]*Next — Exile[\s\S]*They settle in the south[\s\S]*Later \(previews\):\n- Far Future: Much later\./.test(t), t);
+  assert(!/A queen is crowned/.test(t), 'later arcs are previews');
+  assert(/## The user's own plans for this story[\s\S]*come before the reference storyline[\s\S]*Ana becomes captain/.test(t));
+  // The check: only relevant events, marks with the reply; out of order is fine; your marks are kept.
+  chat.log = [{ id: 'x1', at: 1, text: 'The east wall falls and Ana holds the gate' }];
+  const ids = ref.arcs[1].events;
+  stub.answers.push(JSON.stringify({ updates: [{ id: ids[0], status: 'happened', note: 'as described' }, { id: ids[2], status: 'progress' }, { id: 'nope', status: 'happened' }] }));
+  const n = await P.checkReference(chat, [{ id: 'x1', at: 1 }], { accepted: [] });
+  assert.strictEqual(n, 2);
+  assert.strictEqual(ref.events[ids[0]].status, 'happened');
+  assert(!/Coronation/.test(stub.asked[stub.asked.length - 1]), 'events far ahead are not checked');
+  P.setRefStatus(chat, ids[1], 'skipped');
+  // A rewind takes back the marks from replies that are gone; yours stay.
+  P.refRewind(chat, 1);
+  assert.strictEqual(ref.events[ids[0]].status, 'coming');
+  assert.strictEqual(ref.events[ids[1]].status, 'skipped');
+  // Finished arcs: brief, with their counts; the story moves on to the next arc.
+  for (const id of ids) if (id !== ids[1]) P.setRefStatus(chat, id, 'happened');
+  t = P.statePinned(chat);
+  assert(/Done so far:\n- The Siege: The city is besieged\. It ends\. \(/.test(t), t);
+  assert(/Now — Exile/.test(t) && /Next — Far Future/.test(t));
+  // Steering.
+  ref.steer = 'aware';
+  assert(/Do not steer the story towards it/.test(P.statePinned(chat)));
+  ref.steer = 'strong';
+  assert(/Follow this storyline closely/.test(P.statePinned(chat)));
 });
 
 (async () => {

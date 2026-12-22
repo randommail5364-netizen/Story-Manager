@@ -90,7 +90,15 @@ The old Classic/Facts code stays in the file but is hidden and does not run for 
 - Counting chapters / reviews / ideas by amount of text instead of number of replies (matters with
   heavy use of *keep going*).
 
-## Shelved idea: playing the MC of an existing webnovel (not to be built until the user asks)
+## Reference files (built in v4.24.0; grew out of the shelved "MC of a webnovel" idea below)
+- Import types per file: Background, Rules, Background & rules, Reference storyline; "written by me" marks the user's own plans/AU (they come before the original).
+- Background → only what is true when the story begins (historical facts, starting facts; undiscovered truths as secrets with their current knowers), all at reply 0, run prefix "ref" (kept through rebuilds and rewinds). Later developments → future events in the outline. Rules → the user's rules.
+- Reference storyline → arcs and detailed events (what, where/when, who, why, needs, reveals, then), never counted as happened. Statuses: coming, in progress, happened, happened differently, deferred, won't happen; any order.
+- After each chunk of replies: one check of the relevant events only (in progress, current + next arc, the user's plans, deferred or other open events the replies touch), at most 30.
+- Pinned: "Ahead in the reference storyline" (finished arcs brief with counts, leftover open events, current and next arc in full, later arcs as previews) and "The user's own plans" (in full, priority). Steering: awareness only / adaptive (default) / strong. The story always wins over the reference.
+- Rewind takes back marks from dropped replies; rebuild resets the checks' marks; the user's marks stay. Diagnostics: files, parts, facts, rules, outline counts, position, checks.
+
+## Shelved idea: playing the MC of an existing webnovel (now covered by reference files)
 - The user gives an outline of the novel's plot (arcs and main events in order: their own notes or a pasted wiki summary; never the novel's text) and which character they replace (the MC mark).
 - After each update the keeper marks each outline event: happened ✓, changed ✎, skipped ✗, coming ○ (one small extra check per update).
 - Pinned message gets a "Canon" section near Coming up: the current arc, the next 2–3 events, and what the user has changed so far. Instruction: steer towards the next canon events, adapted to what is different now; consequences follow the user's changes, not the book; far off-script, the outline becomes a loose guide.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.23.2
+// @version      4.24.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -799,7 +799,9 @@
       // from it, and which device is writing — so all of it syncs, not only new replies.
       (chat.stateLog || []).length, ((chat.stateLog || [])[(chat.stateLog || []).length - 1] || {}).seenKey || '', (chat.stateLog || []).map((c) => c.run).filter((x, i, a) => a.indexOf(x) === i).join(','),
       Object.entries(chat.statePortraits || {}).map(([k, p]) => k + ':' + (p.text || '').length), chat.directorIdeas ? chat.directorIdeas.at + ':' + chat.directorIdeas.ideas.length : '',
-      chat.reviewAt || 0, chat.rolesAt == null ? '' : chat.rolesAt, chat.memoryMsgHash || '', chat.awaitingRebuild ? 1 : 0, chat.writer ? chat.writer.device : '']));
+      chat.reviewAt || 0, chat.rolesAt == null ? '' : chat.rolesAt, chat.memoryMsgHash || '', chat.awaitingRebuild ? 1 : 0, chat.writer ? chat.writer.device : '',
+      // The reference files: what was read, the outline, every mark and the steering.
+      chat.reference ? hashText(JSON.stringify([chat.reference.files, chat.reference.steer, Object.values(chat.reference.events).map((e) => e.id + e.status + (e.by || '')), chat.reference.arcs.length])) : '']));
   }
 
   // Deleting a story's memory: gone from this device, and (through the synced list) from the others
@@ -2083,7 +2085,7 @@
   }
   // One keeper request for changes about the given replies: asked (the strict format with DeepSeek),
   // read, checked and applied to the state. Returns { r, ans, run }.
-  async function askChanges(chat, system, user, items, slot = 0) {
+  async function askChanges(chat, system, user, items, slot = 0, opts = {}) {
     const last = items[items.length - 1].at;
     let ans, err;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -2110,6 +2112,7 @@
       try {
         ans = parseStateAnswer(out);
         if (strict) ans.changes = ans.changes.map(fromStrict);
+        if (opts.allow) ans.changes = ans.changes.filter((c) => c && opts.allow.has(c.op)); // (only the kinds asked for)
         break;
       } catch (e) { err = String(e.message || e).slice(0, 120); }
     }
@@ -2117,7 +2120,7 @@
     if (!ans && items.length > 1) throw Object.assign(new Error('the keeper\'s answer could not be read (' + err + ')'), { cutOff: true });
     if (!ans) throw new Error('the keeper\'s answer could not be read (' + err + ')');
     const byAt = new Map(items.map((it) => [it.at, it]));
-    const run = 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    const run = (opts.runPrefix || 'r') + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
     // Which reply a change comes from. Without a usable "at" (the keeper often leaves it out):
     // the reply its quote is in, else the only reply read, else the last one (what is true after them).
     const inChunk = (at) => byAt.has(at);
@@ -2295,6 +2298,275 @@
     return { low, high, parts: { read, chapters, shorts, reviews, roles, portraits, ideas, cast } };
   }
 
+  // ---------------------------------------------------------------------------
+  // Reference files: background, rules and reference storylines (an outside or planned storyline
+  // that may happen later). Kept apart from what has happened: background becomes what is true
+  // when the story begins (never later developments), rules become the user's rules, and a
+  // reference storyline becomes an outline of events that are only planning material until the
+  // story itself makes them happen.
+  // ---------------------------------------------------------------------------
+  const REF_TYPES = { background: 'Background', rules: 'Rules', both: 'Background & rules', storyline: 'Reference storyline' };
+  const REF_STATUS = { coming: '○ coming', progress: '◐ in progress', happened: '✓ happened', changed: '✎ happened differently', deferred: '⏸ deferred', skipped: '✗ won\'t happen' };
+  const REF_OPEN = new Set(['coming', 'progress', 'deferred']);
+  const REF_STEER = { aware: 'Awareness only', adaptive: 'Adaptive steering', strong: 'Strong adherence' };
+  const REF_CHUNK = 12000; // characters of a reference file per keeper request (detail is kept, so answers are long)
+  const REF_CHECK_MAX = 30; // events looked at in one tracking check (only the relevant ones)
+  const emptyRef = () => ({ files: [], arcs: [], events: {}, seq: 0, steer: 'adaptive', checks: 0, checkedAt: 0, lastCheck: null });
+  const refOf = (chat) => chat.reference || (chat.reference = emptyRef());
+  const hasRef = (chat) => !!(chat.reference && (chat.reference.arcs.length || chat.reference.files.length));
+  const refEvents = (ref, arc) => arc.events.map((id) => ref.events[id]).filter(Boolean);
+
+  // The parts of a reference file to read, each within REF_CHUNK (whole chapters and paragraphs).
+  function refChunks(text) {
+    const out = [];
+    let cur = '';
+    for (const p of splitStory(text)) {
+      if (cur && cur.length + p.length > REF_CHUNK) { out.push(cur); cur = ''; }
+      cur += (cur ? '\n\n' : '') + p;
+    }
+    if (cur.trim()) out.push(cur);
+    return out;
+  }
+
+  // A plain JSON answer from the keeper (every complete object in it, put together).
+  function mergeAnswers(objs) {
+    const out = {};
+    for (const o of objs) for (const [k, v] of Object.entries(o || {})) {
+      if (Array.isArray(v)) out[k] = (Array.isArray(out[k]) ? out[k] : []).concat(v);
+      else if (!(k in out)) out[k] = v;
+    }
+    return out;
+  }
+  async function askJSON(system, user, slot = 0) {
+    let err = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const opts = { json: true };
+      const out = String(await callLLM(system, user + (attempt ? '\n\n(Your last answer could not be read: ' + err + '. Answer with valid JSON only.)' : ''), slot, opts) || '');
+      checkStop();
+      if (opts.finish === 'length') throw Object.assign(new Error('the answer was cut off'), { cutOff: true });
+      const objs = jsonObjects(out).map(([a, b]) => { try { return JSON.parse(out.slice(a, b)); } catch (e) { return null; } }).filter((o) => o && typeof o === 'object');
+      if (objs.length) return mergeAnswers(objs);
+      err = 'no JSON object';
+    }
+    throw new Error('the keeper\'s answer could not be read (' + err + ')');
+  }
+
+  const REF_EVENT_FORM = '{"title":"short name","text":"what happens, in full detail","who":["names"],"where":"where and when","why":"motivations","needs":"what must be true first","reveals":"what comes out","then":"what follows from it"}';
+  const refStorylineSystem = () => [
+    'You turn part of a REFERENCE STORYLINE into an outline. A reference storyline is an outside or planned storyline (for example the original story a fanfiction follows, or the author\'s plans): its events MAY happen later in the user\'s story. They have NOT happened.',
+    'Keep the detail. For every event give what happens, where and when, who takes part and why (their motivations), what must be true first, what is revealed and what follows from it. A long, detailed passage stays long: never squeeze a quest or a chapter into one line; make one event per meaningful step, in the order the text gives them.',
+    'Group the events into arcs (a quest, a chapter, a story arc). "continues": true when the first arc of your answer carries on the last arc already in the outline (named below) instead of starting a new one.',
+    'Answer with JSON only: {"arcs":[{"title":"arc name","summary":"two or three sentences on the whole arc","continues":false,"events":[' + REF_EVENT_FORM + ']}]}',
+  ].join('\n');
+  const refBackgroundSystem = (rules) => [
+    'From a BACKGROUND document for a story (character notes, world notes, the author\'s notes), list:',
+    rules ? '- "rules": what the story must keep to — alternate-universe changes from the original, storytelling constraints, and how things work (abilities, magic, technology, mechanics). One clear sentence each.' : '- "rules": always [] for this document.',
+    '- "future": everything the document says happens LATER, after the story begins: later growth or changes in a character, relationships, affiliations or ranks that come later, planned or original-story events. Each in full detail: ' + REF_EVENT_FORM + '.',
+    'Leave out what is already true when the story begins (that is recorded separately). Answer with JSON only: {"rules":[],"future":[]}',
+  ].join('\n');
+  const REF_BACKGROUND_NOTE = [
+    '',
+    'THIS IS NOT A STORY REPLY. "R0" is a BACKGROUND DOCUMENT (character notes, world notes) for the story, describing things as they are BEFORE the story\'s events. Record only what is TRUE WHEN THE STORY BEGINS:',
+    '- historical facts: who the characters are (addChar, with the names and titles they go by as aliases), basics, appearance, backstory, personality, values, skills, likes and dislikes, groups, world facts;',
+    '- starting facts: how characters see each other and where they stand AT THE START, where someone is when it begins;',
+    '- facts that are already true but not yet discovered (hidden identities, secrets, unknown pasts): addSecret, with only those who already know.',
+    'Leave out completely anything that happens LATER in the document (later growth, relationships or affiliations that come later, future events) — it is recorded separately as possible future developments. No moments, threads, time or scene changes. Every change has "at": 0; in "notes" give one line for reply 0 on what the document covers.',
+  ].join('\n');
+  const REF_BACKGROUND_OPS = new Set(['addChar', 'alias', 'set', 'note', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'world', 'addSecret', 'knows', 'merge']);
+
+  // Events from the keeper's answer into the outline (an arc of their own, or the last one carried on).
+  function addRefArc(ref, a, src, file, continues) {
+    let arc = continues ? ref.arcs.filter((x) => x.file === file && x.src === src).pop() : null;
+    if (!arc) { arc = { id: 'a' + (++ref.seq), title: String(a.title || 'Untitled').trim(), summary: String(a.summary || '').trim(), src, file, events: [] }; ref.arcs.push(arc); }
+    else if (a.summary && !arc.summary.includes(String(a.summary).trim())) arc.summary = (arc.summary + ' ' + String(a.summary).trim()).trim();
+    const str = (v) => (Array.isArray(v) ? v.join(', ') : String(v == null ? '' : v)).trim();
+    for (const e of a.events || []) {
+      if (!e || !str(e.text || e.title)) continue;
+      const id = 'e' + (++ref.seq);
+      ref.events[id] = { id, arc: arc.id, title: str(e.title) || str(e.text).slice(0, 60), text: str(e.text), who: (Array.isArray(e.who) ? e.who : str(e.who).split(/,\s*/)).map(str).filter(Boolean),
+        where: str(e.where), why: str(e.why), needs: str(e.needs), reveals: str(e.reveals), then: str(e.then), src, status: 'coming', hist: [] };
+      arc.events.push(id);
+    }
+    return arc;
+  }
+
+  // Reads the given reference files into a story: background and rules first, then the storylines.
+  // files: [{ name, text, type, mine }]. Each part done is remembered, so a stopped import goes on.
+  async function importReference(chat, files, onStep = () => {}) {
+    const ref = refOf(chat);
+    const order = { background: 0, both: 0, rules: 1, storyline: 2 };
+    const list = files.filter((f) => REF_TYPES[f.type]).sort((a, b) => order[a.type] - order[b.type] || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const f of list) {
+      let rec = ref.files.find((x) => x.name === f.name && x.type === f.type);
+      const parts = refChunks(importText(f.name, f.text));
+      if (!rec) { rec = { name: f.name, type: f.type, mine: !!f.mine, parts: parts.length, done: 0, chars: f.text.length, at: Date.now() }; ref.files.push(rec); }
+      rec.parts = parts.length;
+      const src = f.mine ? 'plan' : 'canon';
+      for (let i = rec.done; i < parts.length; i++) {
+        const part = parts[i];
+        onStep(f.name + ' (part ' + (i + 1) + ' of ' + parts.length + ')');
+        if (f.type === 'storyline') {
+          const last = ref.arcs.filter((x) => x.file === f.name).pop();
+          const user = 'THE OUTLINE SO FAR: ' + (ref.arcs.filter((x) => x.file === f.name).map((x) => x.title).join(' · ') || 'empty') + (last ? '\nTHE LAST ARC: ' + last.title + ' — ' + last.summary : '') +
+            (f.mine ? '\n(This is the user\'s OWN PLAN for their story.)' : '') + '\n\nTHE TEXT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.';
+          const ans = await askJSON(refStorylineSystem(), user);
+          (Array.isArray(ans.arcs) ? ans.arcs : []).forEach((a, k) => addRefArc(ref, a, src, f.name, k === 0 && a.continues === true));
+        } else {
+          if (f.type !== 'rules') {
+            const items = [{ id: 'ref-' + rec.at + '-' + i, at: 0, text: part }];
+            const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nBACKGROUND DOCUMENT (R0):\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.';
+            const got = await askChanges(chat, stateSystem() + REF_BACKGROUND_NOTE, user, items, 0, { allow: REF_BACKGROUND_OPS, runPrefix: 'ref' });
+            rec.facts = (rec.facts || 0) + got.r.accepted.length;
+          }
+          const ans = await askJSON(refBackgroundSystem(f.type !== 'background'), 'THE DOCUMENT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.');
+          const rules = f.type === 'background' ? [] : (Array.isArray(ans.rules) ? ans.rules : []).map((x) => String(typeof x === 'string' ? x : (x && x.text) || '').trim()).filter(Boolean);
+          if (rules.length) {
+            const r = applyChanges(chat.state, rules.map((text) => ({ op: 'rule', text, at: 0, by: 'user', type: 'event', certainty: 'explicit' })), { maxAt: 0, run: 'ref-rules', v: SM_VERSION });
+            if (!r.failed) { chat.state = r.state; chat.stateLog = (chat.stateLog || []).concat(r.log); rec.rules = (rec.rules || 0) + r.accepted.length; }
+          }
+          const future = Array.isArray(ans.future) ? ans.future : [];
+          if (future.length) addRefArc(ref, { title: (f.mine ? 'Your plans' : 'Later developments') + ' (' + f.name.replace(/\.(md|txt)$/i, '') + ')', summary: '', events: future }, src, f.name, true);
+        }
+        rec.done = i + 1;
+        if (!chat.id.startsWith('import-')) await saveChat(chat);
+      }
+    }
+    return ref;
+  }
+
+  // Where the story stands in the outline: the arc it is in, the next one, the ones before and after.
+  // (Your own plans are kept apart: they are always shown while they can still happen.)
+  function refPosition(ref) {
+    const arcs = ref.arcs.filter((a) => a.src !== 'plan');
+    const started = (a) => refEvents(ref, a).some((e) => e.status !== 'coming' && e.status !== 'deferred');
+    const finished = (a) => refEvents(ref, a).every((e) => !REF_OPEN.has(e.status));
+    let cur = -1;
+    arcs.forEach((a, i) => { if (started(a)) cur = i; });
+    if (cur < 0) cur = 0;
+    while (cur < arcs.length - 1 && finished(arcs[cur])) cur++;
+    return { arcs, cur, before: arcs.slice(0, cur), now: arcs[cur] || null, next: arcs[cur + 1] || null, later: arcs.slice(cur + 2), plans: ref.arcs.filter((a) => a.src === 'plan') };
+  }
+  const refEventText = (e) => e.title + ': ' + e.text + [['Who', e.who.join(', ')], ['Where/when', e.where], ['Why', e.why], ['Needs first', e.needs], ['Reveals', e.reveals], ['Then', e.then]].filter(([, v]) => v).map(([k, v]) => ' ' + k + ': ' + v + '.').join('');
+  const refEventLine = (e, full) => '- ' + REF_STATUS[e.status] + ' ' + (full && REF_OPEN.has(e.status) ? refEventText(e) : e.title + (e.note ? ' (' + e.note + ')' : '')) + (full && REF_OPEN.has(e.status) && e.note ? ' [' + e.note + ']' : '');
+  const REF_STEER_TEXT = {
+    aware: 'Background knowledge only: an outside storyline, for keeping the world and the characters consistent. Do not steer the story towards it.',
+    adaptive: 'Planning material, NOT events: nothing here has happened unless it is marked ✓ or ✎. When the story allows, let it move naturally towards the next events, adapted to everything that is different in this story (who is there, what the user\'s character has changed). Events may come in another order. Never force one, never decide what the user\'s character does, and let go of events the story has made impossible.',
+    strong: 'Follow this storyline closely: actively steer the story towards the next events, in turn, adapting them only where this story has already gone another way (✎, ✗ or clear from the story). Never decide what the user\'s character does.',
+  };
+  // The pinned message's section: arcs done in brief, the current and the next arc in full, the rest previewed.
+  function refPinned(chat) {
+    if (!hasRef(chat)) return '';
+    const ref = chat.reference;
+    const p = refPosition(ref);
+    const L = [];
+    if (p.now) {
+      L.push('## Ahead in the reference storyline\n(' + REF_STEER_TEXT[ref.steer || 'adaptive'] + ' What has actually happened in the story always comes first: where this disagrees with the story, the story is right.)');
+      const count = (a) => { const n = {}; for (const e of refEvents(ref, a)) n[e.status] = (n[e.status] || 0) + 1; return Object.entries(n).map(([k, v]) => v + ' ' + REF_STATUS[k].slice(2)).join(', '); };
+      if (p.before.length) L.push('Done so far:\n' + p.before.map((a) => '- ' + a.title + (a.summary ? ': ' + a.summary : '') + ' (' + count(a) + ')').join('\n'));
+      const left = p.before.flatMap((a) => refEvents(ref, a)).filter((e) => REF_OPEN.has(e.status));
+      if (left.length) L.push('Still possible from earlier arcs:\n' + left.map((e) => refEventLine(e, true)).join('\n'));
+      L.push('Now — ' + p.now.title + (p.now.summary ? ' (' + p.now.summary + ')' : '') + ':\n' + refEvents(ref, p.now).map((e) => refEventLine(e, true)).join('\n'));
+      if (p.next) L.push('Next — ' + p.next.title + (p.next.summary ? ' (' + p.next.summary + ')' : '') + ':\n' + refEvents(ref, p.next).map((e) => refEventLine(e, true)).join('\n'));
+      if (p.later.length) L.push('Later (previews):\n' + p.later.map((a) => '- ' + a.title + (a.summary ? ': ' + a.summary : '')).join('\n'));
+    }
+    const plans = p.plans.flatMap((a) => refEvents(ref, a));
+    if (plans.length) {
+      L.push((p.now ? '' : '') + '## The user\'s own plans for this story\n(Written by the user: they come before the reference storyline. ' + (ref.steer === 'aware' ? 'Keep them in mind.' : 'Work towards them when the story allows, without forcing them or deciding what the user\'s character does.') + ' Nothing here has happened unless it is marked ✓ or ✎.)\n' +
+        plans.map((e) => refEventLine(e, true)).join('\n'));
+    }
+    return L.join('\n\n');
+  }
+
+  // The events worth checking after some replies: what is going on or was put off, the open events
+  // of the current and the next arc, your plans, and any open event the new replies seem to touch.
+  function refRelevant(ref, text) {
+    const p = refPosition(ref);
+    const words = new Set(normText(text).split(' ').filter((w) => w.length > 3));
+    const touches = (e) => { let n = 0; for (const w of normText(e.title + ' ' + e.who.join(' ')).split(' ')) if (w.length > 3 && words.has(w)) n++; return n >= 2 || e.who.some((w) => words.has(normText(w).split(' ')[0])); };
+    const all = Object.values(ref.events).filter((e) => REF_OPEN.has(e.status) && e.by !== 'user');
+    const pick = [];
+    const add = (e) => { if (e && !pick.includes(e) && pick.length < REF_CHECK_MAX) pick.push(e); };
+    all.filter((e) => e.status === 'progress').forEach(add);
+    [p.now, p.next].filter(Boolean).forEach((a) => refEvents(ref, a).filter((e) => all.includes(e)).forEach(add));
+    p.plans.forEach((a) => refEvents(ref, a).filter((e) => all.includes(e)).forEach(add));
+    all.filter((e) => e.status === 'deferred' && touches(e)).forEach(add);
+    all.filter(touches).forEach(add);
+    return pick;
+  }
+  const REF_CHECK_SYSTEM = [
+    'You keep track of where a story stands against a REFERENCE STORYLINE (events that may happen in it; they are not events until the story makes them happen).',
+    'For each listed event, say only if the NEW REPLIES change its status:',
+    '"progress" — it has started in the story but is not finished; "happened" — it happened much as described; "changed" — it happened, but differently (say how);',
+    '"deferred" — still possible, but its timing has moved; "skipped" — the story has made it impossible or it clearly will not happen (say why); "coming" — not started after all.',
+    'Events may happen in any order. Only what really happens in the story counts — plans, talk and hints do not. Leave out events the new replies do not change.',
+    'Answer with JSON only: {"updates":[{"id":"e12","status":"happened","note":"short: what happened, or why"}]}',
+  ].join('\n');
+  // After replies are read: one small check of the relevant events (none when nothing is relevant).
+  async function checkReference(chat, items, r) {
+    if (!hasRef(chat)) return null;
+    const ref = chat.reference;
+    const first = items[0].at, last = items[items.length - 1].at;
+    const notes = items.map((it) => { const e = chat.log.find((x) => x.id === it.id); return 'R' + it.at + ': ' + (e ? e.text : ''); });
+    const happened = (r ? r.accepted : []).filter((c) => /^(moment|addThread|step|status|addSecret|knows|newScene|time)$/.test(c.op)).map((c) => '- ' + c.op + ': ' + (c.text || c.how || c.name || c.status || '')).filter((x) => x.length > 10);
+    const text = notes.join('\n') + '\n' + happened.join('\n');
+    const pick = refRelevant(ref, text);
+    if (!pick.length) return null;
+    const user = 'WHAT THE NEW REPLIES (R' + first + (last !== first ? '–R' + last : '') + ') DO:\n' + text + '\n\nTHE EVENTS TO CHECK:\n' + pick.map((e) => e.id + ' [' + e.status + '] ' + refEventText(e)).join('\n') + '\n\nAnswer with the JSON now.';
+    const ans = await askJSON(REF_CHECK_SYSTEM, user);
+    let n = 0;
+    for (const u of Array.isArray(ans.updates) ? ans.updates : []) {
+      const e = u && ref.events[String(u.id)];
+      if (!e || !REF_STATUS[u.status] || e.status === u.status || e.by === 'user' || !pick.includes(e)) continue;
+      e.hist.push({ from: e.status, to: u.status, at: last, note: String(u.note || '').trim(), prevNote: e.note || '' });
+      e.status = u.status;
+      e.note = String(u.note || '').trim();
+      n++;
+    }
+    ref.checks = (ref.checks || 0) + 1;
+    ref.checkedAt = last;
+    ref.lastCheck = { at: Date.now(), reply: last, looked: pick.length, changed: n, total: Object.keys(ref.events).length };
+    return n;
+  }
+  // You mark an event yourself: it is kept as you set it (the checks leave it alone).
+  function setRefStatus(chat, id, status) {
+    const e = chat.reference && chat.reference.events[id];
+    if (!e || !REF_STATUS[status]) return;
+    e.hist.push({ from: e.status, to: status, at: chat.log.length, note: 'set by you', prevNote: e.note || '', by: 'user' });
+    e.status = status;
+    e.note = 'set by you';
+    e.by = 'user';
+  }
+  // A rewind: marks that came from replies that are gone are taken back (yours stay).
+  function refRewind(chat, n) {
+    if (!hasRef(chat)) return;
+    for (const e of Object.values(chat.reference.events)) {
+      while (e.hist.length && e.hist[e.hist.length - 1].at >= n && !e.hist[e.hist.length - 1].by) { const h = e.hist.pop(); e.status = h.from; e.note = h.prevNote || ''; }
+    }
+    if ((chat.reference.checkedAt || 0) >= n) chat.reference.checkedAt = n - 1;
+  }
+  // A rebuild from the whole chat: every mark the checks made is undone (they are made again).
+  function refReset(chat) {
+    if (!hasRef(chat)) return;
+    for (const e of Object.values(chat.reference.events)) {
+      if (e.by === 'user') continue;
+      if (e.hist.length) { e.status = e.hist[0].from; e.note = ''; }
+      e.hist = [];
+    }
+    chat.reference.checkedAt = 0;
+  }
+  // For Diagnostics (no story text).
+  function refDiagnostics(chat) {
+    if (!hasRef(chat)) return 'Reference files: none';
+    const ref = chat.reference;
+    const n = {};
+    for (const e of Object.values(ref.events)) n[e.status] = (n[e.status] || 0) + 1;
+    const p = refPosition(ref);
+    const lc = ref.lastCheck;
+    return 'Reference files: ' + ref.files.map((f) => REF_TYPES[f.type] + (f.mine ? ' (yours)' : '') + ' ' + f.done + '/' + f.parts + ' parts, ' + Math.round(f.chars / 1000) + 'k chars' + (f.facts ? ', ' + f.facts + ' facts' : '') + (f.rules ? ', ' + f.rules + ' rules' : '')).join(' · ') +
+      ' · steering: ' + REF_STEER[ref.steer || 'adaptive'] + ' · outline: ' + ref.arcs.length + ' arcs, ' + Object.keys(ref.events).length + ' events (' + Object.entries(n).map(([k, v]) => v + ' ' + k).join(', ') + '), ' + Object.values(ref.events).filter((e) => e.src === 'plan').length + ' yours, ' + Object.values(ref.events).filter((e) => e.by === 'user').length + ' marked by you' +
+      ' · position: arc ' + (p.cur + 1) + ' of ' + p.arcs.length + ' · checks: ' + (ref.checks || 0) + (lc ? ', last after reply ' + lc.reply + ' (looked at ' + lc.looked + ' of ' + lc.total + ' events, ' + lc.changed + ' changed) ' + ago(lc.at) : '');
+  }
+
   // Reads what is new (or, for a rebuild, the whole chat from the start) into the state.
   async function updateState(id, msgs, { force = false, noHold = false } = {}) {
     const chat = await getChat(id, true);
@@ -2307,7 +2579,8 @@
     const hold = noHold ? 0 : Math.max(0, Number(settings.holdBack) || 0);
     if (hold) replies = replies.slice(0, Math.max(0, replies.length - hold));
     if (force) {
-      chat.state = emptyState(); chat.stateLog = []; chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.reviewEnds = []; chat.statePortraits = {}; chat.directorIdeas = null; chat.rolesAt = null;
+      // (What the reference files' background and rules gave is kept: it is not from the replies.)
+      chat.stateLog = (chat.stateLog || []).filter((c) => /^ref/.test(c.run || '')); chat.state = replayState(chat.stateLog); refReset(chat); chat.log = []; chat.chapters = []; chat.processedIds = []; chat.stateRefused = []; chat.reviewAt = 0; chat.reviewEnds = []; chat.statePortraits = {}; chat.directorIdeas = null; chat.rolesAt = null;
     }
     const done = new Set(chat.log.map((e) => e.id));
     const todo = replies.filter((r) => !done.has(r.id));
@@ -2339,11 +2612,17 @@
     const moreChapters = () => { chapters = chapters.then(() => writeStateChapters(chat, job, raw)).catch((e) => { if (e.stopped) chapterError = chapterError || e; }); };
     try {
       for (const ch of chunks) {
+        let chunkResult = null;
         const range = ch.length === 1 ? 'reply ' + ch[0].at : 'replies ' + ch[0].at + '–' + ch[ch.length - 1].at;
         await job('summarise', 'Read ' + range + ' into the story state', async () => {
           const r = await readIntoState(chat, ch);
+          chunkResult = r;
           return r.accepted.length + ' changes';
         });
+        // Where the story stands against the reference storyline (only the relevant events).
+        if (hasRef(chat) && Object.keys(chat.reference.events).length) {
+          try { await job('check', 'Checked the reference storyline against ' + range, async () => { const n = await checkReference(chat, ch, chunkResult); return n == null ? 'nothing relevant' : n + ' changed'; }); } catch (e) { if (e.stopped) throw e; }
+        }
         chat.processedIds = chat.processedIds.concat(ch.map((x) => x.id)).slice(-300);
         chat.lastUpdate = Date.now();
         chat.lastError = '';
@@ -2675,6 +2954,7 @@
   // its history, with no keeper request; the new replies are read as they come.
   function rewindToReply(chat, n) {
     rewindState(chat, n);
+    refRewind(chat, n);
     // Back to the last review that ended before reply n (the ones after it are done again).
     chat.reviewEnds = (chat.reviewEnds || []).filter((x) => x < n);
     if ((chat.reviewAt || 0) >= n) chat.reviewAt = chat.reviewEnds.length ? chat.reviewEnds[chat.reviewEnds.length - 1] : 0;
@@ -2739,6 +3019,8 @@
     const ORDER = { overdue: 0, today: 1, soon: 2, later: 3, waiting: 4 };
     if (sched.length) out.push('## Coming up\n(Worked out from the story clock. Something overdue has NOT happened off-screen: bring it up, or let the characters notice it was missed.)\n' +
       sched.sort((a, b) => ORDER[a[1].state] - ORDER[b[1].state] || (a[1].days || 0) - (b[1].days || 0)).map(([t, d]) => '- ' + d.when[0].toUpperCase() + d.when.slice(1) + ': ' + t.text + ' (' + t.owners.map(name).join(', ') + ')').join('\n'));
+    const refText = refPinned(chat);
+    if (refText) out.push(refText);
     const ideas = ((settings.director || 'lively') !== 'off' && chat.directorIdeas && chat.directorIdeas.ideas) || [];
     if (ideas.length) out.push('## What could happen next\n(Ideas, not events. When a scene allows, bring in one of them naturally — or something like it — so the story moves without waiting for the user. Never force one, never use several at once, never decide what the user\'s character does.)\n' + ideas.map((x) => '- ' + x.text + (x.why ? ' (' + x.why + ')' : '')).join('\n'));
     const secrets = Object.values(s.secrets);
@@ -7364,11 +7646,11 @@
     const conv = opts.tool ? { toolId: opts.tool.id, toolRevision: opts.tool.revision, modelId: opts.tool.modelId } : await rpc('GET', '/conversations/' + (opts.botChatId || chat.id));
     const toolId = conv && (conv.toolId || (conv.tool && conv.tool.id));
     if (!toolId) throw new Error('Could not find which bot this chat uses');
-    const last = opts.lastText != null ? { text: opts.lastText } : [...(await fetchMessages(chat.id, { mode: 'latest' }))].reverse().find((m) => m.role === 'assistant');
+    const last = opts.opening != null ? null : opts.lastText != null ? { text: opts.lastText } : [...(await fetchMessages(chat.id, { mode: 'latest' }))].reverse().find((m) => m.role === 'assistant');
     const plan = buildPlan(chat);
     // The first message may carry more than usual: it is the only one at first.
     const memory = plan ? composeMemory(Object.assign(plan, { budget: Math.max(plan.budget, 30000) }), '').text : '';
-    const text = memory + '\n\n(OOC: ' + (opts.lastText != null ? 'We are continuing a story that was written elsewhere. ' : 'We are continuing our story from a previous chat that became too long. ') +
+    const text = opts.opening != null ? memory + '\n\n(OOC: The notes above are the background for a new story: nothing in them has happened yet unless they say so. Begin the story from my message below.)\n\n' + opts.opening : memory + '\n\n(OOC: ' + (opts.lastText != null ? 'We are continuing a story that was written elsewhere. ' : 'We are continuing our story from a previous chat that became too long. ') +
       'The notes above hold everything important so far.' + (last ? ' This was your last reply there:)\n\n' + last.text.slice(-6000) +
       '\n\n(OOC: Continue the story from exactly this point, in the same style.)' : ' Continue the story from where it left off.)');
     const res = await rpc('POST', '/chat', {
@@ -7389,7 +7671,7 @@
     for (const e of copy.log) e.inherited = true;
     copy.inheritedMarked = true;
     delete copy.importedFrom;
-    logJob(copy, { kind: 'continue', label: opts.lastText != null ? 'Continued the imported story (' + (chat.importedFrom || 'files') + ')' : 'Continued the story from chat ' + chat.id.slice(0, 8), ok: true, ms: 0 });
+    logJob(copy, { kind: 'continue', label: opts.opening != null ? 'Started a new story with reference files' : opts.lastText != null ? 'Continued the imported story (' + (chat.importedFrom || 'files') + ')' : 'Continued the story from chat ' + chat.id.slice(0, 8), ok: true, ms: 0 });
     chats[id] = copy;
     if (!chatIndex.includes(id)) chatIndex.push(id);
     await Store.set('chatIndex', chatIndex);
@@ -7399,7 +7681,7 @@
     copy.pinnedMemoryId = null;
     copy.tool = { toolId, revision: conv.toolRevision || (conv.tool && conv.tool.revision) || 1, modelId: conv.modelId || (conv.model && conv.model.id) || '' };
     if (openerId) await pinMemory(copy, String(openerId), text.replace(MEM_BLOCK_RE, ''));
-    if (opts.lastText != null) return id; // (the import's working copy is not a chat of its own)
+    if (opts.lastText != null || opts.opening != null) return id; // (the import's working copy is not a chat of its own)
     chat.continuedIn = id;
     logJob(chat, { kind: 'continue', label: 'Story continued in a new chat (' + id.slice(0, 8) + ')', ok: true, ms: 0 });
     await saveChat(chat);
@@ -8730,13 +9012,110 @@
     };
     pick.click();
   }
+  // Choosing reference files and what each one is, then reading them. target: an existing chat
+  // (its memory gets them) or { bot, pathOf } for a new story with them.
+  function pickReference(target) {
+    const pick = el('input', { type: 'file', accept: '.txt,.md,text/plain,text/markdown', multiple: true });
+    pick.onchange = async () => {
+      const files = [...(pick.files || [])].filter((f) => /\.(txt|md)$/i.test(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+      if (!files.length) return;
+      const rows = files.map((f) => {
+        const type = el('select', {}, ...Object.entries(REF_TYPES).map(([k, v]) => el('option', { value: k }, v)));
+        const mine = el('input', { type: 'checkbox' });
+        type.onchange = () => { mine.checked = type.value === 'rules' || type.value === 'both'; };
+        return { f, type, mine, node: el('div', { class: 'entrybox' }, el('b', {}, f.name + ' (' + Math.round(f.size / 1000) + 'k)'), type,
+          el('label', {}, mine, ' Written by me (my own plans, my AU) — comes before the original')) };
+      });
+      const opening = target.chat ? null : el('textarea', { rows: 4, placeholder: 'Your first message: how the story begins' });
+      const close = () => overlay.remove();
+      const overlay = el('div', { class: 'panel', style: 'display:block;overflow:auto;padding:14px;z-index:2147483647' },
+        el('h1', {}, '📚 Reference files'),
+        el('div', { class: 'hint' }, 'Background: characters, world, history — only what is true when the story begins goes into the memory; later developments become possible future events. Rules: alternate-universe changes, constraints, how things work. Background & rules: both (sorted by the keeper). Reference storyline: events that may happen later (an original story, your plans) — an outline, never counted as happened until your story makes it happen.'),
+        ...rows.map((r) => r.node),
+        opening ? el('label', {}, 'How the story begins') : null, opening,
+        el('div', { class: 'btns' },
+          el('button', { class: 'btn primary', onclick: async () => {
+            if (opening && !opening.value.trim()) { toast('Write your first message first', true); return; }
+            const list = [];
+            for (const r of rows) list.push({ name: r.f.name, type: r.type.value, mine: r.mine.checked, text: await r.f.text() });
+            close();
+            await runReferenceImport(target, list, opening ? opening.value.trim() : null);
+          } }, target.chat ? 'Read them into this story' : 'Read them and start the story'),
+          el('button', { class: 'btn', onclick: close }, 'Cancel')));
+      root.append(overlay);
+    };
+    pick.click();
+  }
+  async function runReferenceImport(target, list, opening) {
+    const t0 = Date.now();
+    if (target.chat) {
+      const chat = target.chat;
+      if (busy[chat.id]) { toast('The story is being updated right now — try again in a moment', true); return; }
+      busy[chat.id] = true; stopRequested[chat.id] = false; keepAwake(true); setStatus();
+      try {
+        await importReference(chat, list, (step) => { toast('Reading ' + step + '…'); });
+        logJob(chat, { kind: 'update', label: 'Read the reference files (' + list.map((f) => f.name).join(', ') + ')', ok: true, ms: Date.now() - t0 });
+        toast('Reference files read. See the 📚 Reference tab.');
+      } catch (e) {
+        logJob(chat, { kind: 'update', label: 'Reading the reference files', ok: false, ms: Date.now() - t0, error: String(e.message || e).slice(0, 200) });
+        toast(e.stopped ? 'Stopped. What was read is kept; add the same files again to go on.' : 'Could not read the reference files: ' + (e.message || e) + ' — what was read is kept; add the same files again to go on.', !e.stopped);
+      } finally {
+        busy[chat.id] = false; if (!anyBusy()) keepAwake(false); setStatus();
+        await saveChat(chat);
+        renderPanel(true);
+        schedulePinned(chat, 1000);
+      }
+      return;
+    }
+    // A new story: the memory is built in a working copy, then a new chat starts with it pinned.
+    const id = 'import-' + uuid4();
+    const imp = Object.assign(newChat(id), { format: 'state', enabled: true, setupCast: { text: '', cast: [], imported: true } });
+    chats[id] = imp;
+    try {
+      await importReference(imp, list, (step) => { toast('Reading ' + step + '…'); });
+      const newId = await continueInNewChat(imp, Object.assign({ opening }, typeof target.bot === 'string' ? { botChatId: target.bot } : { tool: target.bot }));
+      location.href = target.pathOf(newId);
+    } catch (e) {
+      toast(e.stopped ? 'Stopped.' : 'Could not start the story: ' + (e.message || e), !e.stopped);
+    } finally {
+      delete chats[id];
+    }
+  }
+  // The Reference tab: the steering, the files, and the outline with every event's mark (tap to change).
+  function referenceView(chat) {
+    const box = el('div');
+    const draw = () => {
+      if (!hasRef(chat)) { box.replaceChildren(el('div', { class: 'hint' }, 'No reference files yet.')); return; }
+      const ref = chat.reference;
+      const p = refPosition(ref);
+      const steer = el('select', { onchange: async () => { ref.steer = steer.value; await saveChat(chat); toast('Steering: ' + REF_STEER[ref.steer]); } },
+        ...Object.entries(REF_STEER).map(([k, v]) => el('option', { value: k, selected: (ref.steer || 'adaptive') === k }, v + (k === 'adaptive' ? ' (default)' : ''))));
+      const eventRow = (e) => {
+        const sel = el('select', { onchange: async () => { setRefStatus(chat, e.id, sel.value); await saveChat(chat); draw(); } },
+          ...Object.entries(REF_STATUS).map(([k, v]) => el('option', { value: k, selected: e.status === k }, v)));
+        return el('details', { class: 'entrybox' }, el('summary', {}, REF_STATUS[e.status] + ' ' + e.title + (e.by === 'user' ? ' (you)' : '')),
+          el('div', {}, refEventText(e)), e.note ? el('div', { class: 'hint' }, e.note) : null, sel);
+      };
+      const arcBox = (a, tag) => el('details', { class: 'entrybox', open: tag === 'now' }, el('summary', {}, (tag === 'now' ? '▶ ' : tag === 'next' ? '→ ' : '') + a.title + ' · ' + refEvents(ref, a).filter((e) => !REF_OPEN.has(e.status)).length + '/' + a.events.length),
+        a.summary ? el('div', { class: 'hint' }, a.summary) : null, ...refEvents(ref, a).map(eventRow));
+      box.replaceChildren(
+        el('label', {}, 'How closely the story follows the reference storyline'), steer,
+        el('div', { class: 'hint' }, 'Files: ' + ref.files.map((f) => f.name + ' — ' + REF_TYPES[f.type] + (f.mine ? ', yours' : '') + (f.done < f.parts ? ' (' + f.done + ' of ' + f.parts + ' parts read: add it again to go on)' : '')).join(' · ')),
+        ...p.arcs.map((a, i) => arcBox(a, i === p.cur ? 'now' : i === p.cur + 1 ? 'next' : '')),
+        ...(p.plans.length ? [el('label', {}, 'Your plans'), ...p.plans.map((a) => arcBox(a, 'now'))] : []),
+        el('div', { class: 'btns' }, el('button', { class: 'btn', onclick: () => pickReference({ chat }) }, '📚 Add more reference files')));
+    };
+    draw();
+    return box;
+  }
   // A bot's own page (no chat yet): start a new story with this bot from an imported story.
   const botPages = {}; // slug → { tool } once checked (tool null: not a bot)
   function botPageView(slug, tool) {
     return el('div', { class: 'status' },
       el('b', {}, 'A new story with ' + (tool.title || 'this bot')),
       el('div', {}, 'Import a story you have as .txt or .md files (one or several, read in name order). Story Manager reads it into the story memory, then starts a new chat with this bot that carries on from where the story ends — with the memory pinned in it.'),
-      el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => pickAndImport(tool, (id) => '/' + slug + '/c/' + id, '') }, 'Import a story (.txt / .md)')),
+      el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => pickAndImport(tool, (id) => '/' + slug + '/c/' + id, '') }, 'Import a story (.txt / .md)'),
+        el('button', { class: 'btn', onclick: () => pickReference({ bot: tool, pathOf: (id) => '/' + slug + '/c/' + id }) }, '📚 Start a story with reference files')),
       el('div', { class: 'hint' }, 'Tip: change "Y/N" and similar to your own name in the files first. The new chat uses your default persona.'));
   }
 
@@ -8808,7 +9187,7 @@
     // Only the open sub-tab is drawn (a long story has a lot of text); switching tabs keeps edits.
     const showTab = (k) => memTab === k || allMemTabs;
     // The State tabs' contents, drawn the first time each is opened.
-    const stateBoxes = stateMode(chat) ? { people: el('div'), threads: el('div'), changes: el('div'), meanwhile: el('div') } : {};
+    const stateBoxes = stateMode(chat) ? Object.assign({ people: el('div'), threads: el('div'), changes: el('div'), meanwhile: el('div') }, hasRef(chat) ? { reference: el('div') } : {}) : {};
     const editors = [];
     const chapterEds = [];
     const chapterBox = el('div', {}), entryBox = el('div', {}), secretsBox = el('div', {});
@@ -8816,7 +9195,7 @@
     const buildTab = (k) => {
       if (built[k]) return;
       built[k] = true;
-      if (stateBoxes[k]) { stateBoxes[k].replaceChildren(k === 'people' ? stateCharactersView(chat) : k === 'threads' ? stateThreadsView(chat) : k === 'meanwhile' ? meanwhileView(chat) : stateChangesView(chat)); return; }
+      if (stateBoxes[k]) { stateBoxes[k].replaceChildren(k === 'people' ? stateCharactersView(chat) : k === 'threads' ? stateThreadsView(chat) : k === 'meanwhile' ? meanwhileView(chat) : k === 'reference' ? referenceView(chat) : stateChangesView(chat)); return; }
       if (k === 'chapters') { chat.chapters.forEach((c, i) => chapterEds.push(chapterEditor(c, i, chat))); chapterBox.replaceChildren(...chapterEds.map((ed) => ed.node)); }
       if (k === 'characters') {
         chat.entries.forEach((e) => editors.push(factsMode(chat) ? factsEntryView(chat, e) : entryEditor(chat, e)));
@@ -8826,7 +9205,7 @@
     };
     if (showTab('chapters')) buildTab('chapters');
     if (showTab('characters')) buildTab('characters');
-    for (const k of ['people', 'threads', 'changes', 'meanwhile']) if (stateMode(chat) && showTab(k)) buildTab(k);
+    for (const k of Object.keys(stateBoxes)) if (showTab(k)) buildTab(k);
 
     const save = async (quiet) => {
       const snap = snapshot(chat);
@@ -9089,7 +9468,7 @@
       (() => {
         const st = chat.state || {};
         const views = stateMode(chat)
-          ? [['story', '📖 Story'], ['people', '👥 Characters (' + Object.keys(st.chars || {}).length + ')'], ['threads', '🧵 Threads (' + Object.values(st.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status)).length + ')'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['changes', '🕘 Changes'], ['meanwhile', '🎬 Meanwhile']]
+          ? [['story', '📖 Story'], ['people', '👥 Characters (' + Object.keys(st.chars || {}).length + ')'], ['threads', '🧵 Threads (' + Object.values(st.threads || {}).filter((t) => !CLOSED_STATUS.has(t.status)).length + ')'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['changes', '🕘 Changes'], ['meanwhile', '🎬 Meanwhile']].concat(hasRef(chat) ? [['reference', '📚 Reference (' + Object.values(chat.reference.events).filter((e) => REF_OPEN.has(e.status)).length + ')']] : [])
           : [['story', '📖 Story'], ['chapters', '📚 Chapters (' + chat.chapters.length + ')'], ['characters', '👥 Characters (' + chat.entries.length + ')']];
         if (!views.some(([k]) => k === memTab)) memTab = 'story';
         const bar = el('nav', { class: 'subtabs' }, ...views.map(([k, label]) => el('button', { class: memTab === k ? 'on' : '', onclick: (ev) => {
@@ -9193,7 +9572,8 @@
       el('div', { class: 'btns' },
         el('button', { class: 'btn', disabled: isBusy, onclick: () => runNow(true) }, 'Rebuild from whole chat'),
         el('button', { class: 'btn', disabled: isBusy, onclick: continueNew }, 'Continue in a new chat'),
-        el('button', { class: 'btn', disabled: isBusy, onclick: importNew }, 'Import a story (.txt / .md)')),
+        el('button', { class: 'btn', disabled: isBusy, onclick: importNew }, 'Import a story (.txt / .md)'),
+        stateMode(chat) ? el('button', { class: 'btn', disabled: isBusy, onclick: () => pickReference({ chat }) }, '📚 Add reference files') : null),
       // (The old format's repair tools work on summaries and facts a State story does not have.)
       stateMode(chat) ? null : el('details', { class: 'entrybox' }, el('summary', {}, '🛠 Repair tools (rarely needed)'), el('div', { class: 'btns' },
         el('button', { class: 'btn', disabled: isBusy || !chat.log.length, onclick: async () => {
@@ -9833,7 +10213,7 @@
         Object.keys(chat.state.threads).length + ' threads, ' + Object.keys(chat.state.secrets).length + ' secrets, ' + chat.state.moments.length + ' moments, ' + (chat.stateLog || []).length + ' changes · ' +
         (busy[chat.id] ? 'updating now: ' + ((progress[chat.id] || {}).step || '') + ' (' + ((progress[chat.id] || {}).done || 0) + ' of ' + ((progress[chat.id] || {}).total || '?') + ' steps)' : 'not updating') +
         (chat.stateReport ? ' · last update (' + chat.stateReport.replies + '): ' + chat.stateReport.applied + ' applied, ' + chat.stateReport.rejected.length + ' refused' : '') + '\n' +
-        'Sizes: ' + stateSizes(chat) + '\n' + stateDiagnostics(chat) : '') +
+        'Sizes: ' + stateSizes(chat) + '\n' + stateDiagnostics(chat) + refDiagnostics(chat) + '\n' : '') +
       'Memory health: ' + (chat ? memoryHealth(chat) : 'no chat') + '\n' +
       (chat && factsMode(chat) ? 'Fact quality: ' + factQualityText(chat) + '\n' : '') +
       (chat && factsMode(chat) ? sortingText(chat) : '') +
@@ -10008,7 +10388,7 @@
       entries: (chat.entries || []).map((e) => ({ name: e.name, kind: e.kind, aliases: e.aliases || [], text: e.text, pinText: e.pinText || '', miniText: e.miniText || '' })),
       pinnedMessage: pinned,
       state: chat.state || null, stateLog: chat.stateLog || [], stateReport: chat.stateReport || null, stateRefused: chat.stateRefused || [],
-      statePortraits: chat.statePortraits || {}, reviewAt: chat.reviewAt || 0, directorIdeas: chat.directorIdeas || null,
+      statePortraits: chat.statePortraits || {}, reviewAt: chat.reviewAt || 0, directorIdeas: chat.directorIdeas || null, reference: chat.reference || null,
     };
   }
   function exportForTesting() {

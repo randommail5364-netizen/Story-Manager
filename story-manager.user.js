@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.25.0
+// @version      4.25.1
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -7709,7 +7709,7 @@
     if (!id) throw new Error('MiniApps did not start a new chat');
     const copy = Object.assign(JSON.parse(JSON.stringify(chat)), {
       id, processedIds: [], processedCount: 0, readCount: 0, knownMessages: 0, backlog: null, lastError: '',
-      sentSinceInject: 1, history: [], continuedFrom: chat.id,
+      sentSinceInject: 1, history: [], continuedFrom: chat.id.startsWith('import-') ? null : chat.id,
     });
     // These summaries are of replies in the old chat, not missing ones.
     for (const e of copy.log) e.inherited = true;
@@ -8803,10 +8803,23 @@
 
   // Single-page app: also pick the chat id up from the address bar.
   let lastHref = '';
+  let chatPathShape = '';
+  Promise.resolve(Store.get('chatPathShape', '')).then((v) => { if (v && !chatPathShape) chatPathShape = v; }).catch(() => {});
+  // The address of a chat: shaped like the chats opened before (with this bot's name in it when the shape has one).
+  function chatPath(id, slug) {
+    if (chatPathShape) {
+      const parts = chatPathShape.split('/');
+      if (slug && parts.length > 3 && parts.indexOf('{id}') > 1 && !/^(c|chats?)$/i.test(parts[1])) parts[1] = slug;
+      return parts.join('/').replace('{id}', id);
+    }
+    return slug ? '/' + slug + '/c/' + id : '/c/' + id;
+  }
   setInterval(() => {
     if (location.href === lastHref) return;
     lastHref = location.href;
     const m = location.href.match(UUID_RE);
+    // How MiniApps' chat addresses look (learned from real ones), to open a chat Story Manager made.
+    if (m && location.pathname.includes(m[0])) { const t = location.pathname.replace(m[0], '{id}'); if (t !== chatPathShape) { chatPathShape = t; Store.set('chatPathShape', t).catch(() => {}); } }
     if (m) synced.then(() => setCurrent(m[0].toLowerCase()));
     // A page without a chat (e.g. MiniApps' new-chat page): the panel must not go on showing the
     // last chat as if it were this one.
@@ -9192,8 +9205,8 @@
     return el('div', { class: 'status' },
       el('b', {}, 'A new story with ' + (tool.title || 'this bot')),
       el('div', {}, 'Import a story you have as .txt or .md files (one or several, read in name order). Story Manager reads it into the story memory, then starts a new chat with this bot that carries on from where the story ends — with the memory pinned in it.'),
-      el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => pickAndImport(tool, (id) => '/' + slug + '/c/' + id, '') }, 'Import a story (.txt / .md)'),
-        el('button', { class: 'btn', onclick: () => pickReference({ bot: tool, pathOf: (id) => '/' + slug + '/c/' + id }) }, '📚 Start a story with reference files')),
+      el('div', { class: 'btns' }, el('button', { class: 'btn primary', onclick: () => pickAndImport(tool, (id) => chatPath(id, slug), '') }, 'Import a story (.txt / .md)'),
+        el('button', { class: 'btn', onclick: () => pickReference({ bot: tool, pathOf: (id) => chatPath(id, slug) }) }, '📚 Start a story with reference files')),
       el('div', { class: 'hint' }, 'Tip: change "Y/N" and similar to your own name in the files first. The new chat uses your default persona.'));
   }
 
@@ -9433,13 +9446,13 @@
       try {
         toast('Starting the new chat…');
         const id = await continueInNewChat(chat);
-        location.href = location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : '/c/' + id;
+        location.href = location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : chatPath(id);
       } catch (e) {
         toast('Could not start the new chat: ' + (e.message || e), true);
       }
     };
 
-    const importNew = () => pickAndImport(chat.id, (id) => (location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : '/c/' + id), 'This chat stays as it is.');
+    const importNew = () => pickAndImport(chat.id, (id) => (location.pathname.includes(chat.id) ? location.pathname.replace(chat.id, id) : chatPath(id)), 'This chat stays as it is.');
 
     const undo = async () => {
       if (!chat.history.length) return;
@@ -9458,7 +9471,8 @@
     const sortCount = chat.__sortCount.n;
     return el('div', {},
       el('div', { class: 'status' },
-        !location.href.toLowerCase().includes(chat.id) ? el('div', { class: 'error' }, '⚠ This chat is not open: you are seeing the last story you opened. Open a chat (or send your first message in a new one) to see its own memory.') : null,
+        !location.href.toLowerCase().includes(chat.id) ? el('div', { class: 'error' }, '⚠ This chat is not open: you are seeing the last story you opened. Open a chat (or send your first message in a new one) to see its own memory.',
+          el('div', { class: 'btns' }, el('button', { class: 'btn', onclick: () => { location.href = chatPath(chat.id, (chat.tool && chat.tool.slug) || ''); } }, 'Go to this story\'s chat'))) : null,
         el('div', {}, el('b', {}, chat.title || 'Chat'), ' · ', chat.id.slice(0, 8)),
         (() => { const g = onGitHub(chat); return el('div', {}, 'On GitHub: ', el('b', {}, g.yes ? '✓ Yes' : '✗ No'), g.yes ? '' : ' (' + g.why + ')'); })(),
         versionLine(chat),

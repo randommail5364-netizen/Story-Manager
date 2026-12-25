@@ -1214,6 +1214,21 @@ test2('reference files: background is what is true at the start, rules are yours
   assert(/Follow this storyline closely/.test(P.statePinned(chat)));
 });
 
+test2('a whole story prompt also sets where the story starts (time, threads) and its instructions become rules', async () => {
+  const chat = newStory();
+  chat.id = 'c2';
+  stub.answers.push(JSON.stringify({ notes: [{ reply: 0, text: 'prompt' }], changes: [
+    { op: 'addChar', id: 'ana', name: 'Ana', at: 0 }, { op: 'time', kind: 'set', date: '2025-06-12', part: 'morning', at: 0 },
+    { op: 'addThread', id: 'find-sister', owners: ['ana'], kind: 'goal', text: 'Ana wants to find her missing sister', at: 0 },
+    { op: 'moment', who: ['ana'], text: 'not allowed', at: 0 }] }));
+  stub.answers.push(JSON.stringify({ rules: ['Write in second person'], future: [] }));
+  await P.importReference(chat, [{ name: 'prompt.md', type: 'prompt', mine: true, text: 'A prompt.' }]);
+  assert(chat.state.threads['find-sister'], 'the opening goal is an open thread');
+  assert.strictEqual(chat.state.moments.length, 0);
+  assert.deepStrictEqual(chat.state.rules.map((r) => r.text), ['Write in second person']);
+  assert(chat.stateLog.some((c) => c.op === 'time' && c.at === 0), 'the starting time is recorded');
+});
+
 (async () => {
   for (const [name, fn] of tests2) { n++; try { await fn(); console.log('  ✓ ' + name); } catch (e) { failed++; console.log('  ✗ ' + name + '\n    ' + String(e.message).split('\n').slice(0, 8).join('\n    ')); } }
   console.log(failed ? failed + ' of ' + n + ' state checks failed.' : 'All ' + n + ' state checks passed.');

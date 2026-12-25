@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MiniApps Story Manager
 // @namespace    https://github.com/randommail5364-netizen/Story-Manager
-// @version      4.24.5
+// @version      4.25.0
 // @description  Keeps a "story state" for MiniApps.ai stories (characters, relationships, threads, secrets, world) and feeds it back to the AI. Work in progress.
 // @downloadURL  https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
 // @updateURL    https://raw.githubusercontent.com/randommail5364-netizen/Story-Manager/claude/brave-mayer-u1eutx/story-manager.user.js
@@ -2305,13 +2305,14 @@
   // reference storyline becomes an outline of events that are only planning material until the
   // story itself makes them happen.
   // ---------------------------------------------------------------------------
-  const REF_TYPES = { characters: 'Characters', background: 'World & background', rules: 'Rules', both: 'Background & rules', storyline: 'Reference storyline' };
+  const REF_TYPES = { characters: 'Characters', background: 'World & background', rules: 'Rules', both: 'Background & rules', prompt: 'Whole story prompt', storyline: 'Reference storyline' };
   // What each type is for (shown under each file's choice when importing).
   const REF_TYPE_HELP = {
     characters: 'Character sheets or a character bible: who they are, looks, personality, backstory, skills, relationships. Only what is true when the story begins goes into the memory; anything that happens to them later becomes a possible future event.',
     background: 'World lore and setting: places, history, factions, how the world works. Only what is true when the story begins goes into the memory; later developments become possible future events.',
     rules: 'What the story must keep to: changes from the original (your AU), storytelling rules, how magic or abilities work. They become your Rules, which the manager never changes.',
     both: 'A document with background AND rules mixed (e.g. your fanfiction notes): the keeper sorts each part into characters/world facts or rules.',
+    prompt: 'A complete story prompt: the setting, characters, rules, how the story should be written AND where it starts (the opening situation, time, who is where, goals already in play). Everything is sorted: characters and world into the memory, instructions into your Rules, the opening situation into Now and open threads, anything planned for later into your plans.',
     storyline: 'Events that may happen later: the original story you are following, or your planned plot. Kept as an outline that is never counted as happened until your story makes it happen.',
   };
   const REF_STATUS = { coming: '○ coming', progress: '◐ in progress', happened: '✓ happened', changed: '✎ happened differently', deferred: '⏸ deferred', skipped: '✗ won\'t happen' };
@@ -2380,6 +2381,12 @@
     '- facts that are already true but not yet discovered (hidden identities, secrets, unknown pasts): addSecret, with only those who already know.',
     'Leave out completely anything that happens LATER in the document (later growth, relationships or affiliations that come later, future events) — it is recorded separately as possible future developments. No moments, threads, time or scene changes. Every change has "at": 0; in "notes" give one line for reply 0 on what the document covers.',
   ].join('\n');
+  // A whole story prompt also sets where the story starts: the time, who is where, what is already under way.
+  const REF_PROMPT_NOTE = [
+    '',
+    'This document is a WHOLE STORY PROMPT, so it may also say how the story OPENS. Record that opening situation too, still with "at": 0: the starting time (time), where each character is and what they are doing or feeling at the start (set), and goals, problems or promises already under way at the start (addThread). Instructions on how to write the story are not facts: leave them out here (they are recorded as rules).',
+  ].join('\n');
+  const REF_PROMPT_OPS = new Set(['addChar', 'alias', 'set', 'note', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'world', 'addSecret', 'knows', 'merge', 'time', 'addThread', 'schedule']);
   const REF_BACKGROUND_OPS = new Set(['addChar', 'alias', 'set', 'note', 'view', 'bond', 'addGroup', 'group', 'join', 'leave', 'world', 'addSecret', 'knows', 'merge']);
 
   // Events from the keeper's answer into the outline (an arc of their own, or the last one carried on).
@@ -2402,7 +2409,7 @@
   // files: [{ name, text, type, mine }]. Each part done is remembered, so a stopped import goes on.
   async function importReference(chat, files, onStep = () => {}) {
     const ref = refOf(chat);
-    const order = { characters: 0, background: 0, both: 0, rules: 1, storyline: 2 };
+    const order = { characters: 0, background: 0, both: 0, prompt: 0, rules: 1, storyline: 2 };
     const list = files.filter((f) => REF_TYPES[f.type]).sort((a, b) => order[a.type] - order[b.type] || a.name.localeCompare(b.name, undefined, { numeric: true }));
     for (const [doc, f] of list.entries()) {
       let rec = ref.files.find((x) => x.name === f.name && x.type === f.type);
@@ -2423,13 +2430,14 @@
           if (f.type !== 'rules' && !((rec.factsDone || 0) > i)) {
             const items = [{ id: 'ref-' + rec.at + '-' + i, at: 0, text: part }];
             const user = 'THE STATE NOW:\n<<<\n' + stateView(chat) + '\n>>>\n\nBACKGROUND DOCUMENT (R0):\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.';
-            const got = await askChanges(chat, stateSystem() + REF_BACKGROUND_NOTE, user, items, 0, { allow: REF_BACKGROUND_OPS, runPrefix: 'ref' });
+            const isPrompt = f.type === 'prompt';
+            const got = await askChanges(chat, stateSystem() + REF_BACKGROUND_NOTE + (isPrompt ? REF_PROMPT_NOTE : ''), user, items, 0, { allow: isPrompt ? REF_PROMPT_OPS : REF_BACKGROUND_OPS, runPrefix: 'ref' });
             rec.facts = (rec.facts || 0) + got.r.accepted.length;
             rec.factsDone = i + 1; // (a stop after this goes on with the second step, not the facts again)
             if (!chat.id.startsWith('import-')) await saveChat(chat);
           }
-          const ans = await askJSON(refBackgroundSystem(f.type === 'both' || f.type === 'rules'), 'THE DOCUMENT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.');
-          const rules = !(f.type === 'both' || f.type === 'rules') ? [] : (Array.isArray(ans.rules) ? ans.rules : []).map((x) => String(typeof x === 'string' ? x : (x && x.text) || '').trim()).filter(Boolean);
+          const ans = await askJSON(refBackgroundSystem(f.type === 'both' || f.type === 'rules' || f.type === 'prompt'), 'THE DOCUMENT:\n<<<\n' + part + '\n>>>\n\nAnswer with the JSON now.');
+          const rules = !(f.type === 'both' || f.type === 'rules' || f.type === 'prompt') ? [] : (Array.isArray(ans.rules) ? ans.rules : []).map((x) => String(typeof x === 'string' ? x : (x && x.text) || '').trim()).filter(Boolean);
           if (rules.length) {
             const r = applyChanges(chat.state, rules.map((text) => ({ op: 'rule', text, at: 0, by: 'user', type: 'event', certainty: 'explicit' })), { maxAt: 0, run: 'ref-rules', v: SM_VERSION });
             if (!r.failed) { chat.state = r.state; chat.stateLog = (chat.stateLog || []).concat(r.log); rec.rules = (rec.rules || 0) + r.accepted.length; }
@@ -9063,7 +9071,7 @@
         const type = el('select', {}, ...Object.entries(REF_TYPES).map(([k, v]) => el('option', { value: k }, v)));
         const mine = el('input', { type: 'checkbox' });
         const help = el('div', { class: 'hint' }, REF_TYPE_HELP[type.value]);
-        type.onchange = () => { mine.checked = type.value === 'rules' || type.value === 'both'; help.textContent = REF_TYPE_HELP[type.value]; };
+        type.onchange = () => { mine.checked = type.value === 'rules' || type.value === 'both' || type.value === 'prompt'; help.textContent = REF_TYPE_HELP[type.value]; };
         return { f, type, mine, node: el('div', { class: 'entrybox' }, el('b', {}, f.name + ' (' + Math.round(f.size / 1000) + 'k)'), type, help,
           el('label', {}, mine, ' Written by me (my own plans, my AU) — comes before the original')) };
       });
